@@ -1,0 +1,16 @@
+# 帳密
+.env
+
+# 執行產物：截圖、紀錄、程序檔
+*.png
+playwright_demo/shiny_shots/
+playwright_demo/shiny_log.txt
+*.pid
+*.pid.stop
+
+# Python
+__pycache__/
+*.pyc
+
+# Claude Code 本機設定
+.claude/settings.local.json
