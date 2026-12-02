@@ -5,6 +5,7 @@
 *.png
 playwright_demo/shiny_shots/
 playwright_demo/shiny_log.txt
+playwright_demo/wb_log.txt
 *.pid
 *.pid.stop
 
