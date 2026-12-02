@@ -81,6 +81,14 @@ def auto_login(page, username: str, password: str, timeout_ms: int = 60_000) -> 
     Returns True 若登入成功，False 若逾時或失敗。
     """
     print(f"[login] 嘗試登入帳號: {username}")
+    # 2026-12 改版後的登入框畫在 canvas 上，改讀遊戲的標題畫面狀態操作
+    if enter_from_title(page, username, password, timeout_ms / 1000):
+        return True
+    return False
+
+
+def _auto_login_html_form(page, username: str, password: str, timeout_ms: int = 60_000) -> bool:
+    """舊版（HTML 登入框）流程，保留備查。"""
     deadline = time.time() + timeout_ms / 1000
 
     # ── Step 1: 語言選擇畫面 → 點選「中文」─────────────────────────────────
@@ -253,6 +261,92 @@ def _wait_until(condition, deadline: float, label: str = "", poll: float = 0.5) 
             pass
         time.sleep(poll)
     print(f"[login] 等待「{label}」逾時", file=sys.stderr)
+    return False
+
+
+# ── 標題畫面（2026-12 改版：登入框畫在 canvas 上）────────────────────────────
+#
+# 標題畫面由遊戲物件的 layarJudul 控制：
+#   bahasa  語言選擇；login  登入框（點欄位才會冒出 HTML input）；
+#   menu    ["baru","lanjut","akun"] = 新遊戲／繼續／切換帳號，有存檔時游標預設在「繼續」。
+# 不要用固定座標點選單：舊的 (0.5, 0.74) 現在剛好是「切換帳號」，會被登出。
+
+NAME_FIELD = (0.555, 0.528)   # 登入框「名稱」欄（canvas 比例）
+PASS_FIELD = (0.555, 0.6125)  # 登入框「密碼」欄
+
+JS_JUDUL = """() => { const g = globalThis.__pwGame; if (!g) return null;
+    const j = g.layarJudul;
+    return {terbuka: !!j?.terbuka, bahasa: !!j?.bahasa, login: !!j?.login,
+            menu: j?.menu || [], kursor: j?.kursor, net: g.jaringan?.status}; }"""
+
+
+def title_state(page):
+    """讀標題畫面狀態；抓不到遊戲物件時回傳 None。"""
+    from shiny_watch import grab_game
+    try:
+        if not grab_game(page.context, page):
+            return None
+        return page.evaluate(JS_JUDUL)
+    except (PWError, RuntimeError):
+        return None
+
+
+def _fill_canvas_form(page, username: str, password: str) -> bool:
+    """canvas 登入框：點欄位 → 出現 HTML input → 填入；密碼填完按 Enter 送出。"""
+    _canvas_click(page, *NAME_FIELD, "名稱欄")
+    time.sleep(0.6)
+    name = page.locator("input[type=text]:visible").first
+    if name.count() and name.input_value() != username:
+        name.fill(username)
+    _canvas_click(page, *PASS_FIELD, "密碼欄")
+    time.sleep(0.6)
+    pw = page.locator("input[type=password]:visible").first
+    if not pw.count():
+        print("[login] 點密碼欄後沒有出現輸入框", file=sys.stderr)
+        return False
+    pw.fill("")
+    pw.type(password, delay=50)
+    pw.press("Enter")
+    print("[login] 已送出帳密")
+    return True
+
+
+def enter_from_title(page, username: str, password: str, timeout: float = 90) -> bool:
+    """從標題畫面（語言／登入框／選單）一路進到遊戲世界。已在世界中直接回傳 True。"""
+    deadline = time.time() + timeout
+    stuck = 0
+    while time.time() < deadline:
+        st = title_state(page)
+        if st is None:
+            time.sleep(1)
+            continue
+        if not st["terbuka"]:
+            if st["net"] == "siap":
+                print("[login] ✅ 已在遊戲世界")
+                return True
+            time.sleep(1)
+            continue
+        if st["bahasa"]:
+            _canvas_click(page, 0.5, 0.73, "中文")
+        elif st["login"]:
+            if not _fill_canvas_form(page, username, password):
+                return False
+            time.sleep(3)
+            if (title_state(page) or {}).get("login"):
+                print("[login] ❌ 送出後仍在登入框（帳密錯誤或伺服器沒回應）", file=sys.stderr)
+                return False
+            continue
+        elif "lanjut" in st["menu"]:
+            i = st["menu"].index("lanjut")
+            page.evaluate(f"() => {{ globalThis.__pwGame.layarJudul.kursor = {i}; }}")
+            page.keyboard.press("Enter")
+            print("[login] 選「繼續」")
+            stuck += 1
+            if stuck >= 3:  # 可能被公告擋住：點「出發」
+                _canvas_click(page, 0.78, 0.81, "出發")
+                stuck = 0
+        time.sleep(2)
+    print("[login] 進入遊戲世界逾時", file=sys.stderr)
     return False
 
 

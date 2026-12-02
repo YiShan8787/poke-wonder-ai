@@ -45,6 +45,15 @@ MAIN_JS_NEEDLE = "a.perbarui(i,t)"
 
 BALL_ORDER = ["ultra", "great", "poke", "premier"]  # 不含 master：大師球太珍貴，不自動使用
 MAX_THROWS = 20          # 每隻閃光最多丟幾顆
+# 圖鑑目標（還沒有、也還沒登記的種類）：普通寶可夢，只用精靈球、少丟幾顆，不截圖。
+# 精靈球至少留 DEX_BALL_RESERVE 顆，超級球／高級球／紀念球都留給閃光；不夠時暫停圖鑑捕捉
+DEX_BALL_ORDER = ["poke"]
+DEX_BALL_RESERVE = 5
+DEX_MAX_THROWS = 5
+MODES = {
+    "shiny": {"label": "閃光", "balls": BALL_ORDER, "throws": MAX_THROWS, "shots": True},
+    "dex": {"label": "圖鑑未有", "balls": DEX_BALL_ORDER, "throws": DEX_MAX_THROWS, "shots": False},
+}
 SCAN_RADIUS = 14         # 偵測距離（格，曼哈頓距離）
 THROW_START_TIMEOUT = 20 # 按 B 後等多久開始丟球動畫（含走過去的時間）
 CATCH_ANIM_TIMEOUT = 30  # 丟球動畫最長等待
@@ -70,20 +79,25 @@ def _find_needle_column(page) -> int:
 
 
 def grab_game(ctx, page) -> bool:
-    if page.evaluate("() => !!globalThis.__pwGame"):
+    # 斷線退回登入畫面、重新登入時，遊戲會換一個新物件，舊的沒有連線（jaringan 不存在或為 mati），要重抓。
+    # 不能用 waktuGame 有沒有在動來判斷：丟球動畫時遊戲時間會暫停，會誤判。
+    # 重抓時直接覆蓋、不先刪除：其他監測程式（wb_watch）可能正在用這個物件。
+    if page.evaluate("""() => { const g = globalThis.__pwGame;
+        return !!g && !!g.jaringan && g.jaringan.status !== 'mati'; }"""):
         return True
     line, col = _find_needle_column(page)
     cdp = ctx.new_cdp_session(page)
     try:
+        page.evaluate("() => { globalThis.__pwGrabbed = false; }")
         cdp.send("Debugger.enable")
         bp = cdp.send("Debugger.setBreakpointByUrl", {
             "urlRegex": MAIN_JS_RE, "lineNumber": line, "columnNumber": col,
-            "condition": "(globalThis.__pwGame = a, false)",
+            "condition": "(globalThis.__pwGame = a, globalThis.__pwGrabbed = true, false)",
         })
         ok = False
         for _ in range(40):
             time.sleep(0.25)
-            if page.evaluate("() => !!globalThis.__pwGame"):
+            if page.evaluate("() => globalThis.__pwGrabbed === true"):
                 ok = True
                 break
         cdp.send("Debugger.removeBreakpoint", {"breakpointId": bp["breakpointId"]})
@@ -104,23 +118,53 @@ JS_SCAN = """async ({radius}) => {
     if (!p || !g.spawn) return {ok: false, why: 'not in world'};
     let batas = null;
     try { batas = g.batasTangkap(); } catch (e) {}
-    const found = [];
+    const batasMaks = batas?.aktif ? batas.maks : null;
+    // 圖鑑：這個種類要擁有幾隻（隊伍＋PC）。
+    //   自己還沒登記 → 1 隻（拿去登記）；已登記就不用這 1 隻；
+    //   之後每一個進化階段 → 多 1 隻（留著進化後登記）。該階段的形態都已登記或已擁有就不用。
+    //   例：走路草 → 臭臭花 → 霸王花／美麗花：都沒有時要 3 隻；
+    //       尼多力諾已登記、尼多王沒有 → 要 1 隻（進化成尼多王）
+    //   閃光不能登記，所以不算在擁有數裡（有閃光皮丘還是要一隻普通皮丘去登記）
+    const punyaN = {};
+    for (const m of [...g.tim, ...(g.pc?.semua?.() || [])])
+        if (m && !(sh.varianMon(m) > 0)) punyaN[m.dex] = (punyaN[m.dex] || 0) + 1;
+    const terdaftar = g.pokedex?.daftar || new Set();
+    const evo = d => (g.data?.spesies?.(d)?.evolusi || []).map(e => e.dex);
+    const ada = d => terdaftar.has(d) || (punyaN[d] || 0) > 0;
+    const perlu = d => {
+        let n = terdaftar.has(d) ? 0 : 1, tahap = evo(d);
+        while (tahap.length) {
+            if (!tahap.every(ada)) n++;
+            tahap = [...new Set(tahap.flatMap(evo))];
+        }
+        return n;
+    };
+    const found = [], baru = [];
     for (const n of g.spawn.daftar || []) {
         if (!n.mon || n.__pwTried) continue;
-        if (!(sh.varianDariPribadi(n.mon.pribadi) > 0)) continue;
         const jarak = Math.abs(n.x - p.x) + Math.abs(n.y - p.y);
         if (!n.aktif || n.tersembunyi || n.ditangkap || n.milik || !(n.mon.hp > 0) || jarak > radius) continue;
-        found.push({n, info: {nama: n.nama, dex: n.dex, lv: n.mon.level ?? n.level, x: n.x, y: n.y, jarak}});
+        // 別的玩家正在打的（共享野生寶可夢）丟球會被拒絕；世界王、別人的寶可夢、劇情用的也抓不到
+        if (g.liarBersama?.terkunci?.(n) || n.wb || n.lms || n.wop || n.skrip?.tetap || n.sqLiar || n.pengikut) continue;
+        const lv = n.mon.level ?? n.level;
+        const info = {nama: n.nama, dex: n.dex, lv, x: n.x, y: n.y, jarak};
+        if (sh.varianDariPribadi(n.mon.pribadi) > 0) { found.push({n, info}); continue; }
+        const butuh = perlu(n.dex), punya = punyaN[n.dex] || 0;
+        if (punya < butuh && (batasMaks === null || lv <= batasMaks)) baru.push({n, info: {...info, punya, butuh}});
     }
     found.sort((a, b) => a.info.jarak - b.info.jarak);
-    globalThis.__pwCand = found.map(f => f.n);  // 記住物件本身，之後不靠座標找回
+    baru.sort((a, b) => a.info.jarak - b.info.jarak);
+    // 記住物件本身，之後不靠座標找回；閃光在前、圖鑑目標在後
+    globalThis.__pwCand = [...found, ...baru].map(f => f.n);
     const shiny = found.map((f, i) => ({...f.info, idx: i}));
+    const dexBaru = baru.map((f, i) => ({...f.info, idx: found.length + i}));
     return {
         ok: true, peta: g.peta?.nama, auto: !!g.auto?.aktif,
         lewatShiny: g.autoPot?.lewatShiny !== false,
-        batasMaks: batas?.aktif ? batas.maks : null,
+        batasMaks,
         bola: g.bola, jenisBola: g.jenisBola, sibuk: !!g.tangkap,
-        liarCount: (g.spawn.daftar || []).length, shiny,
+        liarCount: (g.spawn.daftar || []).length, shiny, dexBaru,
+        wb: (() => { try { return !!g.worldBoss?.berjalan?.(); } catch (e) { return false; } })(),
     };
 }"""
 
@@ -180,6 +224,8 @@ JS_TARGET_STATE = """() => {
         inList, status: n.status ?? null, aktif: !!n.aktif, ditangkap: !!n.ditangkap,
         tersembunyi: !!n.tersembunyi, hp: n.mon?.hp ?? null,
         throwing: !!g.tangkap && g.tangkap.liar === n,
+        dialog: !!g.dialog?.terbuka,
+        lain: !!g.liarBersama?.terkunci?.(n),  // 別的玩家開始打牠了，丟球會被拒絕
         hasil: g.tangkap && g.tangkap.liar === n ? {berhasil: !!g.tangkap.hasil?.berhasil, meleset: !!g.tangkap.hasil?.meleset} : null,
         popup: (() => { try { return g.popup?.teks ?? g.popup?.pesan ?? null; } catch (e) { return null; } })(),
     };
@@ -201,7 +247,7 @@ def dismiss_dialogs(page, max_steps: int = 15) -> int:
     return n
 
 
-def set_auto(page, want: bool, tries: int = 5) -> bool:
+def set_auto(page, want: bool, tries: int = 10) -> bool:
     for _ in range(tries):
         if auto_on(page) == want:
             return True
@@ -211,8 +257,8 @@ def set_auto(page, want: bool, tries: int = 5) -> bool:
     return auto_on(page) == want
 
 
-def choose_ball(page, bola: dict) -> str | None:
-    want = next((b for b in BALL_ORDER if (bola or {}).get(b, 0) > 0), None)
+def choose_ball(page, bola: dict, order: list[str] = BALL_ORDER) -> str | None:
+    want = next((b for b in order if (bola or {}).get(b, 0) > 0), None)
     if not want:
         return None
     for _ in range(15):
@@ -239,7 +285,7 @@ def recall_companion(page) -> str:
     """戰鬥中就把出戰寶可夢叫回，避免牠把閃光打倒。"""
     r = page.evaluate(JS_RECALL)
     if r == "recalled":
-        log("  已叫回出戰寶可夢（避免打倒閃光）")
+        log("  已叫回出戰寶可夢（避免把目標打倒）")
     return r
 
 
@@ -269,15 +315,17 @@ def screenshot(page, tag: str) -> str:
     return path
 
 
-def try_catch(page, target: dict, dry_run: bool) -> str:
+def try_catch(page, target: dict, dry_run: bool, mode: dict = MODES["shiny"]) -> str:
     """對目標丟球直到抓到、牠離開、球用完或達上限。回傳結果文字。"""
     def gone_reason(st: dict) -> str | None:
         if st.get("gone") or not st.get("inList") or st.get("status") in ("selesai", "hilang"):
             return "牠被打倒了" if st.get("hp") == 0 else "牠已離開或消失"
+        if st.get("lain") and not st.get("throwing"):
+            return "別的玩家正在打牠，放棄"
         return None
 
-    shot_taken = [False]
-    for attempt in range(1, MAX_THROWS + 1):
+    shot_taken = [not mode["shots"]]
+    for attempt in range(1, mode["throws"] + 1):
         if not page.evaluate(JS_LOCK):
             return gone_reason(page.evaluate(JS_TARGET_STATE)) or "找不到目標"
         why = gone_reason(page.evaluate(JS_TARGET_STATE))
@@ -285,7 +333,7 @@ def try_catch(page, target: dict, dry_run: bool) -> str:
             return why
 
         scan = page.evaluate(JS_SCAN, {"radius": 999})
-        ball = choose_ball(page, scan.get("bola"))
+        ball = choose_ball(page, scan.get("bola"), mode["balls"])
         if not ball:
             return "沒有可用的球（不使用大師球）"
         if not page.evaluate(JS_LOCK):
@@ -321,16 +369,20 @@ def try_catch(page, target: dict, dry_run: bool) -> str:
             time.sleep(0.2)
         if hasil is None:
             log(f"  {THROW_START_TIMEOUT}s 內沒有開始丟球，訊息：{st.get('popup')}，狀態：{rd}")
+            if not mode["shots"]:  # 圖鑑目標（不是閃光）：丟不到就換下一隻，不浪費時間
+                return "丟不到（太遠或走不過去）"
             continue
-        if attempt == 1 or not shot_taken[0]:
+        if not shot_taken[0]:
             shot_taken[0] = True
             log(f"  截圖：{screenshot(page, 'throw')}")
 
-        # 等動畫結束
+        # 等動畫結束。沒抓到時遊戲會跳對話框，要關掉丟球狀態才會結束，所以一出現就結束等待
         t0 = time.time()
         while time.time() - t0 < CATCH_ANIM_TIMEOUT:
             st = page.evaluate(JS_TARGET_STATE)
-            if not st.get("throwing"):
+            if not st.get("throwing") or st.get("dialog"):
+                if st.get("hasil"):
+                    hasil = st["hasil"]
                 break
             time.sleep(0.3)
         time.sleep(0.5)
@@ -341,12 +393,14 @@ def try_catch(page, target: dict, dry_run: bool) -> str:
             return "捕捉成功"
         log("  沒丟中" if hasil.get("meleset") else "  沒抓到（掙脫）")
         time.sleep(1.0)
-    return f"丟了 {MAX_THROWS} 次仍未抓到"
+    return f"丟了 {mode['throws']} 次仍未抓到"
 
 
-def handle_target(page, target: dict, dry_run: bool) -> None:
+def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny") -> str:
+    mode = MODES[kind]
     page.evaluate(JS_PICK, target["idx"])
-    log(f"★ 發現目標：{target['nama']} (#{target['dex']}) Lv{target['lv']}，距離 {target['jarak']} 格")
+    need = f"，已有 {target['punya']}／需要 {target['butuh']} 隻" if "butuh" in target else ""
+    log(f"★ 發現{mode['label']}目標：{target['nama']} (#{target['dex']}) Lv{target['lv']}，距離 {target['jarak']} 格{need}")
     was_auto = auto_on(page)
     prev_ball = page.evaluate("() => globalThis.__pwGame.jenisBola")
     result = "未知"
@@ -357,7 +411,7 @@ def handle_target(page, target: dict, dry_run: bool) -> None:
         recall_companion(page)
         page.evaluate(JS_LOCK)
         # 截圖約要 5 秒，改在開始丟球後才截（見 try_catch）
-        result = try_catch(page, target, dry_run)
+        result = try_catch(page, target, dry_run, mode)
     except PWError as e:
         result = f"錯誤：{e}"
     finally:
@@ -375,14 +429,19 @@ def handle_target(page, target: dict, dry_run: bool) -> None:
             ok = set_auto(page, True)
             _auto_pending[0] = not ok  # 沒開回的話，主迴圈會每 30 秒再試
             log(f"  結果：{result}；Auto {'已開回' if ok else '⚠ 無法開回（請手動按 V）'}")
-            log(f"  截圖：{screenshot(page, 'after')}")
+            if mode["shots"]:
+                log(f"  截圖：{screenshot(page, 'after')}")
         except PWError as e:
-            log(f"  ⚠ 開回 Auto 時發生錯誤：{e}")
+            _auto_pending[0] = True  # 主迴圈會每 30 秒再試著開回
+            log(f"  ⚠ 開回 Auto 時發生錯誤，稍後重試：{str(e).splitlines()[0]}")
+    return result
 
 
 # ── 主迴圈 ────────────────────────────────────────────────────────────────────
 
 _auto_pending = [False]   # 抓完後 Auto 還沒成功開回
+_dex_cooldown: dict[int, float] = {}  # 圖鑑目標沒抓到 → 這個種類暫停到某個時間
+DEX_COOLDOWN = 600
 _auto_retry_at = [0.0]
 
 
@@ -395,9 +454,10 @@ def retry_auto(page) -> None:
         log("  Auto 已補開回")
         log(f"  截圖：{screenshot(page, 'auto_restored')}")
 
-def run(dry_run: bool, any_target: bool) -> None:
-    log(f"監測啟動（dry_run={dry_run}, any={any_target}）")
+def run(dry_run: bool, any_target: bool, dex: bool = True) -> None:
+    log(f"監測啟動（dry_run={dry_run}, any={any_target}, 圖鑑捕捉={dex}）")
     warned_lewat = False
+    warned_balls = False
     warned_level = set()
     p = sync_playwright().start()
     browser = None
@@ -435,6 +495,7 @@ def run(dry_run: bool, any_target: bool) -> None:
                         handle_target(page, t, dry_run)
                         log("測試完成，結束監測")
                         return
+                handled = False
                 for t in scan["shiny"]:
                     if scan["batasMaks"] is not None and t["lv"] > scan["batasMaks"]:
                         key = (t["dex"], t["x"], t["y"])
@@ -444,7 +505,25 @@ def run(dry_run: bool, any_target: bool) -> None:
                             screenshot(page, "too_strong")
                         continue
                     handle_target(page, t, dry_run)
+                    handled = True
                     break
+                # 圖鑑：還沒有、也還沒登記的種類。只在 Auto 開著時抓（使用者手動玩時不插手）
+                dex_targets = [t for t in scan["dexBaru"] if _dex_cooldown.get(t["dex"], 0) < time.time()]
+                # 精靈球不夠就暫停圖鑑捕捉（留給閃光），只提醒一次
+                poke_left = (scan.get("bola") or {}).get("poke", 0)
+                if poke_left <= DEX_BALL_RESERVE:
+                    if dex and not warned_balls:
+                        log(f"⚠ 精靈球剩 {poke_left} 顆（保留 {DEX_BALL_RESERVE} 顆給閃光），暫停圖鑑捕捉；買球後會自動恢復")
+                        warned_balls = True
+                    dex_targets = []
+                else:
+                    warned_balls = False
+                # 世界王活動中不抓（wb_watch 會關 Auto 傳送過去，兩邊會互搶 Auto）
+                if dex and not handled and scan["auto"] and not scan["wb"] and dex_targets:
+                    t = dex_targets[0]
+                    if handle_target(page, t, dry_run, "dex") != "捕捉成功":
+                        # 抓不到的種類（例如在水上走不過去）冷卻一陣子，免得 Auto 一直被關掉
+                        _dex_cooldown[t["dex"]] = time.time() + DEX_COOLDOWN
                 time.sleep(1.0)
             except PWError as e:
                 msg = str(e).splitlines()[0]
@@ -479,13 +558,14 @@ def _read_pid() -> int | None:
         return None
 
 
-def start() -> None:
+def start(no_dex: bool = False) -> None:
     pid = _read_pid()
     if pid:
         print(f"監測已在執行（PID {pid}）")
         return
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--run"], cwd=HERE,
+    cmd = [sys.executable, os.path.abspath(__file__), "--run"] + (["--no-dex"] if no_dex else [])
+    proc = subprocess.Popen(cmd, cwd=HERE,
                             creationflags=flags, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     with open(PID_FILE, "w", encoding="utf-8") as f:
@@ -529,15 +609,16 @@ def main() -> None:
     g.add_argument("--run", action="store_true", help="前景執行")
     ap.add_argument("--dry-run", action="store_true", help="不丟球（測試用）")
     ap.add_argument("--any", action="store_true", help="把任何野生寶可夢當目標（測試用，處理一隻後結束）")
+    ap.add_argument("--no-dex", action="store_true", help="不抓圖鑑未有的寶可夢（只抓閃光）")
     args = ap.parse_args()
     if args.start:
-        start()
+        start(args.no_dex)
     elif args.stop:
         stop()
     elif args.status:
         status()
     else:
-        run(args.dry_run, args.any)
+        run(args.dry_run, args.any, not args.no_dex)
 
 
 if __name__ == "__main__":

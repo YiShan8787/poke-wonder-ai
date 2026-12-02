@@ -25,7 +25,7 @@ from playwright.sync_api import Error as PWError
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
-from login import auto_login, wait_for_canvas, _canvas_click, _has_visible_input
+from login import auto_login, wait_for_canvas, _canvas_click, _has_visible_input, title_state
 
 # ── 設定 ─────────────────────────────────────────────────────────────────────
 from creds import get_credentials
@@ -266,11 +266,24 @@ def _wait_for_halus(page, timeout: int = 120) -> bool:
     return False
 
 
+def _login_logo_ratio(img) -> float:
+    """登入／標題畫面上方標誌區的黃色像素比例（世界畫面約 0）。"""
+    W, H = img.size
+    px = list(img.crop((int(W * 0.34), int(H * 0.16), int(W * 0.65), int(H * 0.38))).getdata())
+    return sum(1 for r, g, b in px if r > 200 and g > 160 and b < 110) / len(px)
+
+
 def _queue_visible(page) -> bool:
-    """「伺服器人數眾多」排隊視窗：畫面中央一大塊白色對話框。"""
+    """「伺服器人數眾多」排隊視窗：畫面中央一大塊白色對話框。
+    登入畫面也是中央白框（畫在 canvas 上），但上方有黃色「POKEMON WONDERFUL」標誌，用這點排除。"""
+    if _has_visible_input(page):
+        return False
     import io
     from PIL import Image
-    img = Image.open(io.BytesIO(page.screenshot())).convert("L")
+    shot = Image.open(io.BytesIO(page.screenshot())).convert("RGB")
+    if _login_logo_ratio(shot) > 0.08:
+        return False
+    img = shot.convert("L")
     W, H = img.size
     crop = img.crop((int(W * 0.234), int(H * 0.403), int(W * 0.766), int(H * 0.667)))
     px = list(crop.getdata())
@@ -294,12 +307,15 @@ def _wait_for_queue(page, timeout: int = 600) -> bool:
 
 
 def _in_world(page) -> bool:
-    """畫面是否在遊戲世界：看得到 AUTO 開關或排隊視窗；被對話框蓋住時先清一次再看。"""
-    if _queue_visible(page) or _read_toggle_state_screenshot(page) != "missing":
-        return True
-    _dismiss_dialogues(page, max_clicks=3)
-    time.sleep(1)
-    return _queue_visible(page) or _read_toggle_state_screenshot(page) != "missing"
+    """畫面是否在遊戲世界（不在標題／登入畫面）。
+    只看標題畫面，不看 AUTO 開關：使用者開著選單時開關會被蓋住，但仍在世界中，不能因此重新整理。"""
+    st = title_state(page)
+    if st is not None:
+        return not st["terbuka"]
+    import io
+    from PIL import Image
+    shot = Image.open(io.BytesIO(page.screenshot())).convert("RGB")
+    return _login_logo_ratio(shot) <= 0.08
 
 
 def check_and_enable_auto(page, queue_timeout: int = 600) -> dict:
@@ -503,48 +519,30 @@ def main():
 
 def _enter_world_by_reload(page, args, timeout_ms: int) -> None:
     """重新載入頁面並進入遊戲世界（必要時完整登入），等 hook 攔截到存檔。"""
-    # 若不在遊戲頁面，先導覽；若已在，reload 觸發 game 重新呼叫 api/simpanan
+    # 不在遊戲頁面就導覽；已停在標題／登入畫面就直接操作（不重新整理）；其他情況才 reload
     if "pokewonder" not in page.url:
         page.goto(args.url, wait_until="domcontentloaded", timeout=timeout_ms)
-    else:
+    elif args.force_login or not (title_state(page) or {}).get("terbuka"):
         page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
 
     wait_for_canvas(page, timeout_ms)
     time.sleep(1)
 
-    # ── 判斷是否已有 session ──────────────────────────────
-    token = page.evaluate("() => localStorage.getItem('pokemon.token')")
-    already_in = bool(token) and not args.force_login
+    # 標題畫面：語言 → 登入框（需要時填帳密）→ 選單選「繼續」
+    print("[check] 從標題畫面進入世界...", file=sys.stderr)
+    if not auto_login(page, args.user, args.password, timeout_ms):
+        raise RuntimeError("登入失敗")
+    _wait_for_world(page, timeout=20)
 
-    if already_in:
-        print("[check] Session 有效，快速進入世界...", file=sys.stderr)
-        time.sleep(2)
-        _canvas_click(page, 0.5, 0.73, "lang/skip")
-        time.sleep(0.8)
-        _canvas_click(page, 0.78, 0.81, "skip/skip")
-        time.sleep(2.3)
-        if _has_visible_input(page):
-            # localStorage 有 token 但伺服器 session 已過期 → 跳回登入表單
-            print("[check] Session 已過期，改走完整登入...", file=sys.stderr)
-            page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
-            wait_for_canvas(page, timeout_ms)
-            time.sleep(1)
-            already_in = False
-        else:
-            _canvas_click(page, 0.5, 0.74, "繼續")
-            print("[check] 等待世界載入完成...", file=sys.stderr)
-            _wait_for_world(page, timeout=20)
-
-    if not already_in:
-        print("[check] 未登入，執行完整登入...", file=sys.stderr)
-        if not auto_login(page, args.user, args.password, timeout_ms):
-            raise RuntimeError("登入失敗")
-
-    # 等 hook 攔截 api/simpanan（伺服器慢時可能要 15~30 秒）
+    # 等 hook 攔截 api/simpanan（伺服器慢時可能要 15~30 秒）；沒 reload 時 hook 不在，改用 token 讀
     for _ in range(30):
         if page.evaluate("() => window.__pw_simpanan?.saves?.length > 0"):
             break
         time.sleep(1)
+    else:
+        save = page.evaluate(_JS_FETCH_SAVE_BY_TOKEN) or {}
+        if "tim" in save:
+            page.evaluate("(d) => { window.__pw_simpanan = {saves: [d], uang: d.uang ?? null}; }", save)
 
 
 if __name__ == "__main__":

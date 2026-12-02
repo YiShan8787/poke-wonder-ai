@@ -91,6 +91,8 @@ python auto_check.py --screenshot result.png 2>&1
 |------|------|
 | `D:\work_git\poke-wonder-ai\playwright_demo\auto_check.py` | 主查詢腳本 |
 | `D:\work_git\poke-wonder-ai\playwright_demo\login.py` | 登入模組（`auto_login`、`_canvas_click`、`wait_for_canvas`） |
-| `D:\work_git\poke-wonder-ai\playwright_demo\shiny_watch.py` | 閃光監測（背景執行；`--status`／`--stop`／`--start`，紀錄在 `shiny_log.txt`）；查詢時一併看紀錄 |
+| `D:\work_git\poke-wonder-ai\playwright_demo\shiny_watch.py` | 閃光監測（背景執行；`--status`／`--stop`／`--start`，紀錄在 `shiny_log.txt`）；查詢時一併看紀錄。Auto 開著時也會抓「還沒有、也還沒登記」的種類（用普通球、最多 5 顆，抓不到的種類冷卻 10 分鐘；`--start --no-dex` 關閉） |
+| `D:\work_git\poke-wonder-ai\playwright_demo\wb_watch.py` | 世界王自動參加（背景執行，紀錄在 `wb_log.txt`） |
+| `D:\work_git\poke-wonder-ai\playwright_demo\dex_register.py` | 圖鑑登記（見 poke-dex-register skill） |
 | `D:\work_git\poke-wonder-ai\playwright_demo\detect_leveling.py` | 自動練等偵測腳本（長時間監控） |
 | `D:\work_git\poke-wonder-ai\playwright_demo\README.md` | 帳號資訊與使用說明 |
