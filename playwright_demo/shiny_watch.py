@@ -15,6 +15,8 @@
   只把遊戲物件存到 globalThis.__pwGame，拿到後立刻移除中斷點；遊戲不會停下來。
 - 閃光判定用遊戲自己的 data/shiny.js（varianDariPribadi > 0）。
 - 操作一律用遊戲的按鍵：V = Auto、N = 換球、B = 丟球；鎖定目標用遊戲的 sasaran.kunci（等同點選那隻寶可夢）。
+- 隊伍有寶可夢倒下時走去最近的寶可夢中心回復；被送回寶可夢中心時（全倒、世界王傳回中心）回復；
+  兩種都會走回練功地點開 Auto，見 return_spot.py（--no-return 關閉）。
 - 需要 Auto 設定「略過閃光（Lewati Shiny）」為開啟，Auto 才不會把閃光打倒；關閉時會在紀錄中警告。
 """
 import argparse
@@ -32,6 +34,8 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import sync_playwright
+
+import return_spot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(HERE, "shiny_log.txt")
@@ -454,8 +458,9 @@ def retry_auto(page) -> None:
         log("  Auto 已補開回")
         log(f"  截圖：{screenshot(page, 'auto_restored')}")
 
-def run(dry_run: bool, any_target: bool, dex: bool = True) -> None:
-    log(f"監測啟動（dry_run={dry_run}, any={any_target}, 圖鑑捕捉={dex}）")
+def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) -> None:
+    log(f"監測啟動（dry_run={dry_run}, any={any_target}, 圖鑑捕捉={dex}, 回練功地={back}）")
+    spot_watch = return_spot.Watcher()
     warned_lewat = False
     warned_balls = False
     warned_level = set()
@@ -485,6 +490,14 @@ def run(dry_run: bool, any_target: bool, dex: bool = True) -> None:
                     continue
 
                 retry_auto(page)
+                # 被送回寶可夢中心（全倒、世界王傳回中心）→ 回復後走回練功地點開 Auto
+                # 隊伍有寶可夢倒下 → 走去最近的寶可夢中心回復，再走回練功地點
+                act = spot_watch.observe(page, scan["wb"]) if back and not dry_run else None
+                if act:
+                    trip = return_spot.go_back if act == "back" else return_spot.go_heal
+                    if not trip(page, log, set_auto, dismiss_dialogs, screenshot):
+                        spot_watch.failed()
+                    continue
                 if not scan["lewatShiny"] and not warned_lewat:
                     log("⚠ Auto 設定「略過閃光」是關閉的：Auto 可能會把閃光打倒，建議在 Auto 設定的「其他」頁打開")
                     warned_lewat = True
@@ -558,13 +571,14 @@ def _read_pid() -> int | None:
         return None
 
 
-def start(no_dex: bool = False) -> None:
+def start(no_dex: bool = False, no_return: bool = False) -> None:
     pid = _read_pid()
     if pid:
         print(f"監測已在執行（PID {pid}）")
         return
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    cmd = [sys.executable, os.path.abspath(__file__), "--run"] + (["--no-dex"] if no_dex else [])
+    cmd = [sys.executable, os.path.abspath(__file__), "--run"] + (["--no-dex"] if no_dex else []) \
+        + (["--no-return"] if no_return else [])
     proc = subprocess.Popen(cmd, cwd=HERE,
                             creationflags=flags, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
@@ -610,15 +624,16 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", help="不丟球（測試用）")
     ap.add_argument("--any", action="store_true", help="把任何野生寶可夢當目標（測試用，處理一隻後結束）")
     ap.add_argument("--no-dex", action="store_true", help="不抓圖鑑未有的寶可夢（只抓閃光）")
+    ap.add_argument("--no-return", action="store_true", help="被送回寶可夢中心時不自動走回練功地")
     args = ap.parse_args()
     if args.start:
-        start(args.no_dex)
+        start(args.no_dex, args.no_return)
     elif args.stop:
         stop()
     elif args.status:
         status()
     else:
-        run(args.dry_run, args.any, not args.no_dex)
+        run(args.dry_run, args.any, not args.no_dex, not args.no_return)
 
 
 if __name__ == "__main__":

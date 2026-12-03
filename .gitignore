@@ -6,6 +6,7 @@
 playwright_demo/shiny_shots/
 playwright_demo/shiny_log.txt
 playwright_demo/wb_log.txt
+playwright_demo/train_spot.json
 *.pid
 *.pid.stop
 

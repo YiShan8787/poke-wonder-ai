@@ -58,6 +58,17 @@ python auto_check.py --screenshot result.png 2>&1
 - `maks` 目前讀不到（為 0），HP 只顯示目前值。
 - 一律看 `result.png` 確認畫面（排隊、對話框、Auto 開關顏色）。
 
+### 2.5 有寶可夢倒下（`hp` 為 0）→ 先去寶可夢中心回復
+
+閃光監測開著時會自動處理（Auto 開著、有寶可夢倒下約 5 秒且不在戰鬥中 → 走到最近的寶可夢中心回復 → 走回練功地點開 Auto；紀錄在 `shiny_log.txt` 的「去中心回復」）。
+查詢時若仍看到 `hp: 0`，或監測沒在跑，就手動執行：
+
+```bash
+python return_spot.py --heal 2>&1
+```
+
+完成後再跑一次 `auto_check.py` 確認隊伍 HP 與 Auto。若角色停在寶可夢中心裡（全倒、世界王傳回），用 `python return_spot.py --go` 走回練功地點。
+
 ### 3. 回覆使用者（繁體中文）
 
 ---
@@ -91,7 +102,8 @@ python auto_check.py --screenshot result.png 2>&1
 |------|------|
 | `D:\work_git\poke-wonder-ai\playwright_demo\auto_check.py` | 主查詢腳本 |
 | `D:\work_git\poke-wonder-ai\playwright_demo\login.py` | 登入模組（`auto_login`、`_canvas_click`、`wait_for_canvas`） |
-| `D:\work_git\poke-wonder-ai\playwright_demo\shiny_watch.py` | 閃光監測（背景執行；`--status`／`--stop`／`--start`，紀錄在 `shiny_log.txt`）；查詢時一併看紀錄。Auto 開著時也會抓「還沒有、也還沒登記」的種類（用普通球、最多 5 顆，抓不到的種類冷卻 10 分鐘；`--start --no-dex` 關閉） |
+| `D:\work_git\poke-wonder-ai\playwright_demo\shiny_watch.py` | 閃光監測（背景執行；`--status`／`--stop`／`--start`，紀錄在 `shiny_log.txt`）；查詢時一併看紀錄。Auto 開著時也會抓「還沒有、也還沒登記」的種類（用普通球、最多 5 顆，抓不到的種類冷卻 10 分鐘；`--start --no-dex` 關閉）。有寶可夢倒下時會去最近的寶可夢中心回復；被送回寶可夢中心時（全倒、世界王傳回中心）會回復並走回練功地點開 Auto（`--start --no-return` 關閉這兩項） |
+| `D:\work_git\poke-wonder-ai\playwright_demo\return_spot.py` | 回練功地／回復：記住 Auto 開著時的位置（`train_spot.json`），由 shiny_watch 自動呼叫；`python return_spot.py` 看記住的地點，`--heal` 立刻去中心回復再走回來，`--go` 從中心走回練功地 |
 | `D:\work_git\poke-wonder-ai\playwright_demo\wb_watch.py` | 世界王自動參加（背景執行，紀錄在 `wb_log.txt`） |
 | `D:\work_git\poke-wonder-ai\playwright_demo\dex_register.py` | 圖鑑登記（見 poke-dex-register skill） |
 | `D:\work_git\poke-wonder-ai\playwright_demo\detect_leveling.py` | 自動練等偵測腳本（長時間監控） |
