@@ -647,6 +647,7 @@ def retry_auto(page) -> None:
 def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) -> None:
     log(f"監測啟動（dry_run={dry_run}, any={any_target}, 圖鑑捕捉={dex}, 回練功地={back}）")
     spot_watch = return_spot.Watcher()
+    pot_checked = 0.0
     warned_lewat = False
     warned_balls = False
     warned_level = set()
@@ -676,6 +677,9 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     continue
 
                 retry_auto(page)
+                if time.time() - pot_checked > 300:  # 每 5 分鐘確認一次 Auto 只用便宜的藥
+                    pot_checked = time.time()
+                    return_spot.ensure_pot_limit(page, log)
                 keep_awake(ctx, page)  # 遊戲分頁不在前景／視窗縮小時，Chrome 會把遊戲降速到幾乎停止
                 # 被送回寶可夢中心（全倒、世界王傳回中心）→ 回復後走回練功地點開 Auto
                 # 隊伍有寶可夢倒下 → 走去最近的寶可夢中心回復，再走回練功地點
@@ -688,10 +692,10 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                 # 定期重算最佳練等地（只在 Auto 開著、不在世界王、隊伍沒倒下時）
                 if back and not dry_run and scan["auto"] and not scan["wb"]:
                     maybe_replan(page)
-                # 精靈球不夠（只剩保留給閃光的數量）：去友好商店每次買 10 顆（送 1 顆），買完走回練功地
-                if dex and back and not dry_run and scan["auto"] and not scan["wb"] \
-                        and (scan.get("bola") or {}).get("poke", 0) <= DEX_BALL_RESERVE \
-                        and not (scan.get("tim") or {}).get("pingsan") and time.time() >= _shop_retry[0]:
+                # 精靈球（只剩保留給閃光的數量）或解麻藥不夠：去友好商店每次買 10 個，買完走回練功地
+                if back and not dry_run and scan["auto"] and not scan["wb"] \
+                        and not (scan.get("tim") or {}).get("pingsan") and time.time() >= _shop_retry[0] \
+                        and return_spot.need_shop(page):
                     if not return_spot.go_shop(page, log, set_auto, dismiss_dialogs, screenshot):
                         _shop_retry[0] = time.time() + SHOP_RETRY
                     continue

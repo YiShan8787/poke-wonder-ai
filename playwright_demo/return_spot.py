@@ -31,6 +31,9 @@ STUCK_STEPS = 15         # 連續幾步沒動就算卡住
 FAINT_GRACE = 5          # 看到有寶可夢倒下後等幾秒（且不在戰鬥中）才出發去中心
 BATTLE_WAIT = 60         # 出發前等目前的戰鬥結束最多幾秒
 IDLE_GRACE = 15          # Auto 開在沒有野生寶可夢的地圖（城市）多久後走回練功地
+RETREAT_HP = 0.25        # 練等用的出戰寶可夢 HP 低於這個比例就撤回寶可夢中心
+# Auto 只准用這些藥（便宜的傷藥＋狀態藥）；厲害傷藥、全滿藥、萬靈藥留給重要戰鬥
+POT_ALLOWED = ["potion", "super_potion", "paralyze_heal", "antidote", "awakening", "burn_heal", "ice_heal"]
 
 JS_PLACE = """() => {
     const g = globalThis.__pwGame, p = g?.pemain;
@@ -41,7 +44,7 @@ JS_PLACE = """() => {
             gerak: !!p.bergerak, sibuk: !!g.sibuk, tarung: !!g.tarung?.aktif,
             pingsan: (g.tim || []).filter(m => m && m.hp <= 0).length,
             lead: (m => m && {pribadi: m.pribadi, nama: m.nama, dex: m.dex})(g.tim?.[g.aktif]),
-            tim: (g.tim || []).map(m => ({pribadi: m.pribadi, hp: m.hp})),
+            tim: (g.tim || []).map(m => ({pribadi: m.pribadi, hp: m.hp, maks: m.stat?.hp || 1})),
             ring: g.auto?.ringkasan?.alasan || null,   // Auto 停下的原因（已翻譯的文字）
             event: !!(g.lms?.aktif || g.wop?.aktif)};
 }"""
@@ -152,13 +155,15 @@ class Watcher:
         cooling = time.time() < self.retry_at
         spot0 = load_spot() or {}
         lead_id = (spot0.get("lead") or {}).get("pribadi")
-        lead_hp = next((m["hp"] for m in s["tim"] if m["pribadi"] == lead_id), None)
+        lead_m = next((m for m in s["tim"] if m["pribadi"] == lead_id), None)
+        lead_hp = lead_m["hp"] if lead_m else None
         if not in_pc and s["auto"] and s["liar"] > 0:
             self.last_auto_out = time.time()
         if not in_pc:
             self.pending = False
-            # 練等用的出戰寶可夢倒下：馬上出發回復，不要讓 Auto 把弱的隊友一隻隻換上去送死
-            if s["auto"] and lead_hp is not None and lead_hp <= 0 and not cooling:
+            # 練等用的出戰寶可夢倒下：馬上出發回復，不要讓 Auto 把弱的隊友一隻隻換上去送死。
+            # HP 低於 RETREAT_HP 也撤退（Auto 只用便宜的藥，補不上來時回寶可夢中心免費回復）
+            if s["auto"] and lead_m and lead_hp <= lead_m["maks"] * RETREAT_HP and not cooling:
                 self.faint_since = None
                 return "heal"
             # Auto 開著卻在沒有野生寶可夢的地圖（世界王結束傳回城市）：持續一陣子就走回練功地
@@ -354,7 +359,11 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
         spot = {**(spot or {}), "peta": s["peta"], "x": s["titik"]["x"], "y": s["titik"]["y"],
                 "judul": s["judul"], "t": time.strftime("%Y-%m-%d %H:%M:%S")}
         save_spot(spot)
-    log(f"去中心回復：{s['pingsan']} 隻寶可夢倒下，目前在 {s['judul']} ({s['x']},{s['y']})")
+    lead_id = ((spot or {}).get("lead") or {}).get("pribadi")
+    lead_m = next((m for m in s["tim"] if m["pribadi"] == lead_id), None)
+    why = f"{s['pingsan']} 隻寶可夢倒下" if s["pingsan"] else \
+        f"出戰寶可夢 HP 剩 {lead_m['hp']}/{lead_m['maks']}" if lead_m else "需要回復"
+    log(f"去中心回復：{why}，目前在 {s['judul']} ({s['x']},{s['y']})")
     set_auto(page, False)
     # 叫回場上的寶可夢（練等用的倒下後 Auto 換上的弱隊友），不再戰鬥
     page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif) t.panggil(); } catch (e) {} }")
@@ -381,9 +390,46 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
 
 # ── 買精靈球 ──────────────────────────────────────────────────────────────────
 
-BALL_BUY_N = 10          # 每次買 10 顆（買 10 顆送 1 顆紀念球）
+BALL_BUY_N = 10          # 每次買 10 個（精靈球買 10 顆送 1 顆紀念球）
 BALL_TARGET = 35         # 買到精靈球至少這麼多顆
 MONEY_KEEP = 10000       # 買完至少留這麼多錢
+# 購物清單：(道具, 少於幾個要買, 最少買到幾個)。都是每次 BALL_BUY_N 個
+SHOP_LIST = [("poke_ball", 6, BALL_TARGET), ("paralyze_heal", 3, 10)]
+# 依現有金錢決定要買到幾個（錢多就多買，少跑幾趟）：(預算佔目前金錢的比例, 最多買到幾個)
+SHOP_BUDGET = {"poke_ball": (0.10, 200), "paralyze_heal": (0.03, 50)}
+
+
+def shop_target(item: str, min_target: int, uang: int, harga: int) -> int:
+    """要補到幾個：目前金錢 × 比例 ÷ 單價，取 10 的倍數，介於最少數量和上限之間。"""
+    ratio, cap = SHOP_BUDGET.get(item, (0, min_target))
+    n = int(uang * ratio / max(1, harga)) // BALL_BUY_N * BALL_BUY_N
+    return max(min_target, min(cap, n))
+
+JS_STOK = """(ids) => { const g = globalThis.__pwGame;
+    return {uang: g.uang ?? 0, n: Object.fromEntries(ids.map(i => [i, g.tas.jumlah(i)]))}; }"""
+
+
+JS_POT_LIMIT = """async (allowed) => {
+    const g = globalThis.__pwGame, a = g.autoPot;
+    if (!a) return 'no-autopot';
+    const same = Array.isArray(a.boleh) && a.boleh.length === allowed.length && allowed.every(i => a.boleh.includes(i));
+    if (same) return 'same';
+    a.boleh = [...allowed];          // 等同在 Auto 設定畫面勾選允許的道具，關閉畫面時遊戲會存檔
+    await g.simpan();
+    return 'set';
+}"""
+
+
+def ensure_pot_limit(page, log) -> None:
+    """Auto 只准用便宜的藥（POT_ALLOWED）。設定不同時改回來並存檔。"""
+    if page.evaluate(JS_POT_LIMIT, POT_ALLOWED) == "set":
+        log("Auto 用藥限制：只用傷藥、好傷藥和便宜的狀態藥（厲害傷藥、全滿藥、萬靈藥不用）")
+
+
+def need_shop(page) -> list:
+    """回傳要買的道具（少於門檻的）。"""
+    st = page.evaluate(JS_STOK, [i for i, _, _ in SHOP_LIST])
+    return [i for i, lo, _ in SHOP_LIST if st["n"].get(i, 0) < lo]
 
 # 目前所在商店的店員與商品（等同跟店員講話打開的商店：stokToko 是遊戲開商店時用的同一個函式）
 JS_MART = """async () => {
@@ -400,7 +446,36 @@ JS_MART = """async () => {
     return null;
 }"""
 
-# 買 n 顆精靈球：遊戲的 beliServer（在購買畫面按「YA」時呼叫的同一個函式）
+# 買 n 個道具：遊戲的 beliServer（在購買畫面按「YA」時呼叫的同一個函式）
+JS_BUY = """async ([item, n]) => {
+    const g = globalThis.__pwGame, T = await import('/src/data/toko.js');
+    const lenc = Number.isFinite(g.lencana) ? g.lencana : T.jumlahLencana(g.cerita);
+    const npcs = g.peta?.npc || g.npc || [];
+    for (const npc of (Array.isArray(npcs) ? npcs : Object.values(npcs))) {
+        if (npc?.layanan !== 'toko') continue;
+        const id = npc.toko || g.peta.nama;
+        const stok = T.stokToko(g.aset, g.infoItem.bind(g), id, lenc, g.cerita);
+        const it = stok.find(s => s.id === item);
+        if (!it) continue;
+        const r = await T.beliServer(g, item, n, stok, id);
+        return {...r, harga: it.harga, punya: g.tas.jumlah(item), uang: g.uang};
+    }
+    return {ok: false, pesan: 'not-sold'};
+}"""
+
+# 目前所在商店某個道具的單價（沒賣回傳 null）
+JS_HARGA = """async (item) => {
+    const g = globalThis.__pwGame, T = await import('/src/data/toko.js');
+    const lenc = Number.isFinite(g.lencana) ? g.lencana : T.jumlahLencana(g.cerita);
+    const npcs = g.peta?.npc || g.npc || [];
+    for (const npc of (Array.isArray(npcs) ? npcs : Object.values(npcs))) {
+        if (npc?.layanan !== 'toko') continue;
+        const it = T.stokToko(g.aset, g.infoItem.bind(g), npc.toko || g.peta.nama, lenc, g.cerita).find(s => s.id === item);
+        if (it) return it.harga;
+    }
+    return null;
+}"""
+
 JS_BUY_BALLS = """async (n) => {
     const g = globalThis.__pwGame, T = await import('/src/data/toko.js');
     const lenc = Number.isFinite(g.lencana) ? g.lencana : T.jumlahLencana(g.cerita);
@@ -419,7 +494,9 @@ JS_BALLS = "() => ({poke: globalThis.__pwGame.bola?.poke ?? 0, uang: globalThis.
 def go_shop(page, log, set_auto, dismiss, screenshot=None) -> bool:
     """精靈球不夠：走到最近的友好商店，每次買 10 顆（送 1 顆紀念球）買到 BALL_TARGET 顆，再走回練功地點開 Auto。"""
     b = page.evaluate(JS_BALLS)
-    log(f"買精靈球：剩 {b['poke']} 顆，錢 ¥{b['uang']:,}")
+    st = page.evaluate(JS_STOK, [i for i, _, _ in SHOP_LIST])
+    log(f"去友好商店：精靈球 {b['poke']} 顆、" + "、".join(f"{i} {n}" for i, n in st["n"].items() if i != "poke_ball")
+        + f"，錢 ¥{b['uang']:,}")
     if b["uang"] - 2000 < MONEY_KEEP:
         log(f"  錢不夠（買完要留 ¥{MONEY_KEEP:,}），不買")
         return False
@@ -433,26 +510,38 @@ def go_shop(page, log, set_auto, dismiss, screenshot=None) -> bool:
             set_auto(page, True)
         return False
     mart = page.evaluate(JS_MART)
-    if not mart:
-        log("  這家店沒有賣精靈球")
-    else:
+    if mart:
         _walk_map(page, _near(mart["x"], mart["y"] + 2, 1), None, dismiss)  # 走到櫃台前
-        bought = 0
-        while True:
-            b = page.evaluate(JS_BALLS)
-            if b["poke"] >= BALL_TARGET or b["uang"] - mart["harga"] * BALL_BUY_N < MONEY_KEEP:
+    bought = 0
+    uang0 = page.evaluate(JS_BALLS)["uang"]  # 用出發時的金錢算預算，買了一項不影響下一項
+    for item, lo, min_target in SHOP_LIST:
+        nama = page.evaluate("(i) => globalThis.__pwGame.infoItem(i)?.nama || i", item)
+        harga = page.evaluate(JS_HARGA, item) or 0
+        target = shop_target(item, min_target, uang0, harga)
+        log(f"  {nama}：單價 ¥{harga}，依金錢 ¥{uang0:,} 補到 {target} 個")
+        for _ in range(target // BALL_BUY_N + 1):
+            st = page.evaluate(JS_STOK, [item])
+            if st["n"][item] >= target:
                 break
-            r = page.evaluate(JS_BUY_BALLS, BALL_BUY_N)
+            r = page.evaluate(JS_BUY, [item, BALL_BUY_N])
             dismiss(page)
+            if r.get("pesan") == "not-sold":
+                log(f"  這家店沒有賣{nama}")
+                break
             if not r.get("ok"):
-                log(f"  購買失敗：{r.get('pesan')}")
+                log(f"  {nama}購買失敗：{r.get('pesan')}")
+                break
+            if r["uang"] < MONEY_KEEP:
+                log(f"  錢剩 ¥{r['uang']:,}，停止購買")
                 break
             bought += 1
-            log(f"  買了精靈球 ×{BALL_BUY_N}（¥{r.get('total'):,}）{'，送 ' + str(r.get('bonus')) if r.get('bonus') else ''}"
-                f"；現在 {r.get('poke')} 顆，剩 ¥{r.get('uang'):,}")
+            log(f"  買了{nama} ×{BALL_BUY_N}（¥{r.get('total'):,}）{'，送 ' + str(r.get('bonus')) if r.get('bonus') else ''}"
+                f"；現在 {r.get('punya')} 個，剩 ¥{r.get('uang'):,}")
+            if r["uang"] - r["harga"] * BALL_BUY_N < MONEY_KEEP:
+                break
             time.sleep(0.8)
-        if not bought:
-            log("  沒有買（錢不夠或已經夠了）")
+    if not bought:
+        log("  沒有買（錢不夠或已經夠了）")
     spot = load_spot()
     if not spot:
         return False
