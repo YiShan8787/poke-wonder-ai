@@ -72,7 +72,8 @@ JS_OBJ = """async () => {
     const lvTim = t => Math.max(0, ...(t || []).map(m => m.level || (Array.isArray(m) ? m[1] : 0) || 0));
     // 目前地圖上還沒打過的訓練家（走路時可能被搭話開打）
     const pelatih = (g.npc || []).filter(x => x.petarung && x.tim?.length && !g.sudahKalah?.(x))
-        .map(x => ({nama: x.nama, x: x.x, y: x.y, lvMaks: lvTim(x.tim), lawan: x.tim.map(m => ({dex: m.dex, lv: m.level}))}));
+        .map(x => ({id: x.idCerita || null, nama: x.nama, x: x.x, y: x.y, lvMaks: lvTim(x.tim),
+                    lawan: x.tim.map(m => ({dex: m.dex, lv: m.level}))}));
     let teks = tj.teks;
     try { teks = T.teksTujuan(g, tj); } catch (e) {}
     return {teks, peta: tj.peta || g.peta.nama, x: tj.x ?? null, y: tj.y ?? null, npc: tj.npc || null,
@@ -239,19 +240,24 @@ def fight(page, log) -> str:
     return "menang" if won else "kalah"
 
 
-def approach_npc(page, log, npc_id: str, dismiss) -> bool:
-    """走到 NPC 旁邊、面向牠、跟牠說話。"""
-    pos = page.evaluate(JS_NPC_POS, npc_id)
+def approach_npc(page, log, npc_id: str | None, dismiss, pos0: tuple | None = None) -> bool:
+    """走到 NPC 旁邊、面向牠、跟牠說話。沒有 idCerita 的 NPC 用座標 pos0 找。"""
+    pos = page.evaluate(JS_NPC_POS, npc_id) if npc_id else (list(pos0) if pos0 else None)
     if not pos:
         return False
     nx, ny = pos
     sides = [(nx, ny + 1), (nx - 1, ny), (nx + 1, ny), (nx, ny - 1), (nx, ny + 2)]  # 櫃台後的 NPC 隔一格也能說話
     r = rs._walk_map(page, sides, None, dismiss)
     if r != "arrived":
-        log(f"  走不到 {npc_id} 旁邊（{r}）")
+        # 記下原因：NPC 位置、四周每一格是牆／水／有人，以及從目前位置找不找得到路
+        diag = page.evaluate("""([sides, nx, ny]) => { const g = globalThis.__pwGame, P = g.peta, p = g.pemain;
+            return {pos: [p.x, p.y], npc: [nx, ny], sisi: sides.map(([x, y]) => [x, y,
+                P.dinding?.(x, y) ? '牆' : P.air?.(x, y) ? '水' : g.npc.some(n => n.x === x && n.y === y) ? '人' : '空',
+                !!g.jalurKe(p, x, y)])}; }""", [sides, nx, ny])
+        log(f"  走不到 {npc_id or (nx, ny)} 旁邊（{r}）：{diag}")
         return False
     s = rs._state(page)
-    pos = page.evaluate(JS_NPC_POS, npc_id) or pos
+    pos = (page.evaluate(JS_NPC_POS, npc_id) if npc_id else None) or pos
     dx, dy = pos[0] - s["x"], pos[1] - s["y"]
     d = (int(dx / abs(dx)) if dx else 0, 0) if abs(dx) >= abs(dy) else (0, int(dy / abs(dy)) if dy else 0)
     if d in KEY_TO:
@@ -262,6 +268,41 @@ def approach_npc(page, log, npc_id: str, dismiss) -> bool:
     page.evaluate(JS_INTERACT)
     time.sleep(0.8)
     return True
+
+
+def challenge_blocker(page, log) -> str:
+    """目前地圖上還沒打過的訓練家（最近的）：打得贏（有夠格的寶可夢）就派牠、走過去說話開打。
+    回傳 'fight'（開打了）、'weak'（打不贏；plan 存在 LAST_WEAK）、'none'（沒有訓練家／走不到）。"""
+    import return_spot as _rs
+    import shiny_watch as sw
+    obj = page.evaluate(JS_OBJ) or {}
+    s = _rs._state(page)
+    cands = sorted(obj.get("pelatih") or [], key=lambda t: abs(t["x"] - s["x"]) + abs(t["y"] - s["y"]))
+    for t in cands:
+        plan = plan_fight(page, t["lawan"])
+        if not plan["pick"]:
+            log(f"  {t['nama']}（最高 Lv{t['lvMaks']}）還打不贏")
+            LAST_WEAK.update(plan=plan, lv=t["lvMaks"], nama=t["nama"])
+            return "weak"
+        switch_active(page, plan["pick"]["i"])
+        log(f"  挑戰 {t['nama']}（最高 Lv{t['lvMaks']}），派 {plan['pick']['nama']} Lv{plan['pick']['lv']}")
+        if approach_npc(page, log, t.get("id"), sw.dismiss_dialogs, (t["x"], t["y"])):
+            time.sleep(1.0)
+            talk_through(page)  # 開打前的對話；對戰由下一輪的 on_battle 處理
+            return "fight"
+    return "none"
+
+
+LAST_WEAK: dict = {}
+
+
+def _train_weak(page, log, set_auto, dismiss, screenshot) -> str:
+    """challenge_blocker 判定打不贏：練屬性評分×等級最高的那隻。"""
+    t = (LAST_WEAK.get("plan") or {}).get("train")
+    if t:
+        log(f"  先練 {t['nama']} Lv{t['lv']}（要練到 Lv{LAST_WEAK['lv'] + LV_GAP}）")
+        go_train(page, log, set_auto, dismiss, screenshot, t["nama"])
+    return "train"
 
 
 def obj_foes(obj: dict) -> tuple[list, str]:
@@ -379,6 +420,12 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
                 log(f"  對 {who}（最高 Lv{lv}）派 {plan['pick']['nama']} Lv{plan['pick']['lv']}（屬性評分 {plan['pick']['skor']}）")
         if obj["here"] != obj["peta"]:
             if not rs.travel(page, log, dismiss, obj["peta"]):
+                # 路上可能站著擋路的訓練家（關卡守衛：要主動跟他說話才會開打，他站的格子擋住出口）
+                c = challenge_blocker(page, log)
+                if c == "fight":
+                    continue
+                if c == "weak":
+                    return _train_weak(page, log, set_auto, dismiss, screenshot)
                 log("  走不到任務地圖（可能要坐船或需要特殊道具）")
                 return "blocked"
             continue
@@ -393,7 +440,14 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
                 log(f"  走不到任務地點 ({obj['x']},{obj['y']})：{r}")
                 return "blocked"
         else:
-            log("  任務沒有地點或 NPC，不知道要做什麼")
+            # 任務只寫地圖（例：「追著地痞幫到狩獵地帶」）：劇情要打的訓練家是動態出現在這張地圖上的 → 依序挑戰
+            c = challenge_blocker(page, log)
+            if c == "fight":
+                tries = 0  # 打訓練家算有進展
+                continue
+            if c == "weak":
+                return _train_weak(page, log, set_auto, dismiss, screenshot)
+            log("  任務沒有地點或 NPC，這張地圖上也沒有還沒打過的訓練家，不知道要做什麼")
             return "stuck"
         time.sleep(1.0)
     return "selesai"
@@ -428,17 +482,23 @@ def main() -> None:
         print(json.dumps({"tujuan": obj, "lawanTugas": who or None, "rencana": plan, "penghalang": blocks},
                          ensure_ascii=False, indent=1))
         if args.go:
-            r = run(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, args.steps)
-            if r in ("blocked", "stuck"):
-                # 主線進行不下去：不要停在原地，用 poke-wonder 的練等（最佳練等地＋出戰寶可夢）先練等
-                sw.log(f"  劇情進行不下去（{r}），改去練等")
-                o = page.evaluate(JS_OBJ) or {}
-                go_train(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, o.get("utama", ""))
-            elif r != "train":
-                sw.set_auto(page, True)  # 停下來就開 Auto，監測會照常運作
+            with sw.script_lock():  # 監測暫停回中心／買東西／開 Auto，避免兩個程式搶著操作
+                r = _go(page, sw, args.steps)
             print(json.dumps({"hasil": r}, ensure_ascii=False))
     finally:
         p.stop()  # 只斷線，不關瀏覽器
+
+
+def _go(page, sw, steps: int) -> str:
+    r = run(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, steps)
+    if r in ("blocked", "stuck"):
+        # 主線進行不下去：不要停在原地，用 poke-wonder 的練等（最佳練等地＋出戰寶可夢）先練等
+        sw.log(f"  劇情進行不下去（{r}），改去練等")
+        o = page.evaluate(JS_OBJ) or {}
+        go_train(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, o.get("utama", ""))
+    elif r != "train":
+        sw.set_auto(page, True)  # 停下來就開 Auto，監測會照常運作
+    return r
 
 
 if __name__ == "__main__":

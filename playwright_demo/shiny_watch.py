@@ -348,7 +348,74 @@ def handle_learn(page) -> None:
         set_auto(page, True)
 
 
+CATCH_LOCK = os.path.join(HERE, "catch.lock")
+CATCH_LOCK_MAX = 180  # 鎖最多有效幾秒（程式當掉留下的舊鎖不會永遠擋住）
+
+
+def catch_lock(on: bool) -> None:
+    """監測在抓閃光／圖鑑目標時上鎖：其他程式（劇情、練等規劃、買東西）不開 Auto、不移動角色。"""
+    try:
+        if on:
+            with open(CATCH_LOCK, "w", encoding="utf-8") as f:
+                f.write(f"{os.getpid()} {time.time()}")
+        elif os.path.exists(CATCH_LOCK):
+            os.remove(CATCH_LOCK)
+    except OSError:
+        pass
+
+
+def wait_catch_lock() -> None:
+    """別的程式正在抓寶可夢（catch.lock）就等它抓完，最多 CATCH_LOCK_MAX 秒。"""
+    t0 = time.time()
+    while time.time() - t0 < CATCH_LOCK_MAX:
+        try:
+            with open(CATCH_LOCK, encoding="utf-8") as f:
+                pid, ts = f.read().split()
+            if int(pid) == os.getpid() or time.time() - float(ts) > CATCH_LOCK_MAX:
+                return
+        except (OSError, ValueError):
+            return
+        time.sleep(1)
+
+
+SCRIPT_LOCK = os.path.join(HERE, "script.lock")
+
+
+class script_lock:
+    """劇情（story_step --go）、練等規劃（train_plan --go）、return_spot --go/--heal/--shop 執行期間上鎖：
+    監測只抓閃光、處理學新招，不跑回中心／買東西／重算練等地／自動開 Auto，避免兩個程式搶著操作。"""
+
+    def __enter__(self):
+        try:
+            with open(SCRIPT_LOCK, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+        except OSError:
+            pass
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            with open(SCRIPT_LOCK, encoding="utf-8") as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.remove(SCRIPT_LOCK)
+        except (OSError, ValueError):
+            pass
+        return False
+
+
+def script_busy() -> bool:
+    """別的程式（不是自己）持有腳本鎖、而且還活著。"""
+    try:
+        with open(SCRIPT_LOCK, encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return False
+    return pid != os.getpid() and _pid_alive(pid)
+
+
 def set_auto(page, want: bool, tries: int = 10) -> bool:
+    if want:
+        wait_catch_lock()  # 別的程式正在抓寶可夢時開 Auto，出戰寶可夢會把目標（閃光！）打倒
     for _ in range(tries):
         if auto_on(page) == want:
             return True
@@ -599,6 +666,7 @@ def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny", lead_l
     was_auto = auto_on(page)
     prev_ball = page.evaluate("() => globalThis.__pwGame.jenisBola")
     result = "未知"
+    catch_lock(True)
     try:
         if was_auto:
             log("  已關閉 Auto" if set_auto(page, False) else "  ⚠ 無法關閉 Auto，仍嘗試丟球")
@@ -615,6 +683,7 @@ def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny", lead_l
     except PWError as e:
         result = f"錯誤：{e}"
     finally:
+        catch_lock(False)
         # 不論結果，都要把 Auto 開回來
         try:
             page.evaluate("""() => {
@@ -786,7 +855,9 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     time.sleep(5)
                     continue
 
-                retry_auto(page)
+                busy = script_busy()  # 劇情／練等規劃等腳本正在操作：不跑回中心、買東西、開 Auto
+                if not busy:
+                    retry_auto(page)
                 # 升級學新招（已有 4 招）的畫面一跳出來就處理，不然對話框開著角色不能動、Auto 停住
                 if page.evaluate("() => !!globalThis.__pwGame?.lupaJurus?.mon"):
                     handle_learn(page)
@@ -797,17 +868,17 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                 keep_awake(ctx, page)  # 遊戲分頁不在前景／視窗縮小時，Chrome 會把遊戲降速到幾乎停止
                 # 被送回寶可夢中心（全倒、世界王傳回中心）→ 回復後走回練功地點開 Auto
                 # 隊伍有寶可夢倒下 → 走去最近的寶可夢中心回復，再走回練功地點
-                act = spot_watch.observe(page, scan["wb"]) if back and not dry_run else None
+                act = spot_watch.observe(page, scan["wb"]) if back and not busy and not dry_run else None
                 if act:
                     trip = return_spot.go_back if act == "back" else return_spot.go_heal
                     if not trip(page, log, set_auto, dismiss_dialogs, screenshot):
                         spot_watch.failed()
                     continue
                 # 定期重算最佳練等地（只在 Auto 開著、不在世界王、隊伍沒倒下時）
-                if back and not dry_run and scan["auto"] and not scan["wb"]:
+                if back and not busy and not dry_run and scan["auto"] and not scan["wb"]:
                     maybe_replan(page)
                 # 後排隊員（拿學習裝置的）等級到了：換上場進化，再換回來（每 5 分鐘檢查）
-                if back and not dry_run and scan["auto"] and not scan["wb"] and time.time() >= _evo_at[0]:
+                if back and not busy and not dry_run and scan["auto"] and not scan["wb"] and time.time() >= _evo_at[0]:
                     _evo_at[0] = time.time() + 300
                     if page.evaluate(return_spot.JS_EVO_CAND):
                         log("後排隊員可以進化了：暫時換上場等進化")
@@ -821,10 +892,10 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                         set_auto(page, True)
                         continue
                 # 掛機閒置（Auto 關著、10 分鐘沒移動、沒戰鬥）→ 去練等
-                if back and not dry_run and not scan["wb"]:
+                if back and not busy and not dry_run and not scan["wb"]:
                     maybe_idle_train(page)
                 # 精靈球（只剩保留給閃光的數量）或解麻藥不夠：去友好商店每次買 10 個，買完走回練功地
-                if back and not dry_run and scan["auto"] and not scan["wb"] \
+                if back and not busy and not dry_run and scan["auto"] and not scan["wb"] \
                         and not (scan.get("tim") or {}).get("pingsan") and time.time() >= _shop_retry[0] \
                         and return_spot.need_shop(page):
                     if not return_spot.go_shop(page, log, set_auto, dismiss_dialogs, screenshot):
@@ -869,7 +940,7 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     and time.time() - _dex_last[0] >= DEX_GAP
                 dex_targets = [t for t in dex_targets if lead.get("lv", 0) - t["lv"] >= DEX_MIN_LV_GAP]
                 # 世界王活動中不抓（wb_watch 會關 Auto 傳送過去，兩邊會互搶 Auto）
-                if dex and not handled and scan["auto"] and not scan["wb"] and dex_targets and safe:
+                if dex and not busy and not handled and scan["auto"] and not scan["wb"] and dex_targets and safe:
                     t = dex_targets[0]
                     _dex_last[0] = time.time()
                     if handle_target(page, t, dry_run, "dex", lead.get("lv", 0)) != "捕捉成功":
@@ -892,8 +963,16 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
 
 def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
-        return str(pid) in out
+        # 用 Windows API 檢查，不要開 tasklist：背景程式每開一次子程式就會跳出一個 cmd 視窗
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+        k32.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
     try:
         os.kill(pid, 0)
         return True

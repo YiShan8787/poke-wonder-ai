@@ -43,7 +43,7 @@ JS_PLACE = """() => {
     return {peta: g.peta.nama, ruang: g.peta.prop?.ruang || null, x: p.x, y: p.y,
             auto: !!g.auto?.aktif, titik: g.auto?.aktif ? g.auto.titik || null : null,
             liar: (g.peta.pokemonLiar || []).length, judul: g.judulPeta?.(g.peta.nama) || g.peta.nama,
-            gerak: !!p.bergerak, sibuk: !!g.sibuk, tarung: !!g.tarung?.aktif,
+            gerak: !!p.bergerak, sibuk: !!g.sibuk, tarung: !!g.tarung?.aktif, tanding: !!g.tanding,
             pingsan: (g.tim || []).filter(m => m && m.hp <= 0).length,
             lead: (m => m && {pribadi: m.pribadi, nama: m.nama, dex: m.dex})(g.tim?.[g.aktif]),
             tim: (g.tim || []).map(m => ({pribadi: m.pribadi, hp: m.hp, maks: m.stat?.hp || 1})),
@@ -236,12 +236,19 @@ def _near(x: int, y: int, r: int = 3) -> list:
 def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
     """在目前地圖走到 targets 其中一格；push 有值時到了再往那個方向踏一步（換地圖）。
     回傳 'arrived'（到了，沒換地圖）、'changed'（換地圖了）、'blocked'（走不到）、'timeout'。"""
+    import shiny_watch as _sw
     start = _state(page)
     m0 = start["peta"]
     stuck, last = 0, None
     no_path = None
+    _sw.wait_catch_lock()  # 監測正在抓寶可夢（可能是閃光）時不要移動：一移動丟球就中斷
     t0 = time.time()
     while time.time() - t0 < MAP_TIMEOUT:
+        _sw.wait_catch_lock()
+        try:
+            _sw.keep_awake(page.context, page)  # 走路途中也檢查 Chrome 降速（降速時走路會逾時）
+        except Exception:
+            pass
         s = _state(page)
         if not s:
             time.sleep(0.5)
@@ -252,10 +259,16 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
             dismiss(page)
             time.sleep(0.5)
             continue
-        if s["tarung"] and BATTLE_HOOK and BATTLE_HOOK(page):
-            continue  # 訓練家對戰（story_step 掛上的對戰處理）
-        if s["tarung"] or s["gerak"]:
+        if s["tanding"]:
+            if BATTLE_HOOK and BATTLE_HOOK(page):
+                continue  # 訓練家對戰（story_step 掛上的對戰處理）
             time.sleep(0.5)
+            continue
+        if s["tarung"]:
+            # 野生寶可夢纏住：叫回出戰寶可夢、照樣走開（等它結束可能永遠等不到）
+            page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif && !globalThis.__pwGame.pendamping?.dipanggil) t.panggil(); } catch (e) {} }")
+        if s["gerak"]:
+            time.sleep(0.2)
             continue
         pos = (s["x"], s["y"])
         if pos in targets:
@@ -405,9 +418,10 @@ BALL_BUY_N = 10          # 每次買 10 個（精靈球買 10 顆送 1 顆紀念
 BALL_TARGET = 35         # 買到精靈球至少這麼多顆
 MONEY_KEEP = 10000       # 買完至少留這麼多錢
 # 購物清單：(道具, 少於幾個要買, 最少買到幾個)。都是每次 BALL_BUY_N 個
-SHOP_LIST = [("poke_ball", 6, BALL_TARGET), ("paralyze_heal", 3, 10)]
+SHOP_LIST = [("poke_ball", 6, BALL_TARGET), ("paralyze_heal", 3, 10), ("antidote", 3, 10)]
 # 依現有金錢決定要買到幾個（錢多就多買，少跑幾趟）：(預算佔目前金錢的比例, 最多買到幾個)
-SHOP_BUDGET = {"poke_ball": (0.10, 200), "paralyze_heal": (0.03, 50)}
+# 解毒藥：中毒在走路時也會扣血，沒藥解的話常常還沒走到寶可夢中心就倒下
+SHOP_BUDGET = {"poke_ball": (0.10, 200), "paralyze_heal": (0.03, 50), "antidote": (0.02, 50)}
 
 
 def shop_target(item: str, min_target: int, uang: int, harga: int) -> int:
@@ -617,10 +631,15 @@ def travel(page, log, dismiss, peta: str, x: int | None = None, y: int | None = 
         s = _state(page)
         if not s or not s["tarung"]:
             break
-        if BATTLE_HOOK and BATTLE_HOOK(page):
+        if s["tanding"]:
+            if BATTLE_HOOK and BATTLE_HOOK(page):
+                continue
+            time.sleep(1)
             continue
-        page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif && !globalThis.__pwGame.tanding) t.panggil(); } catch (e) {} }")
+        # 野生寶可夢的戰鬥：叫回出戰寶可夢就出發（不必等戰鬥結束）
+        page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif) t.panggil(); } catch (e) {} }")
         time.sleep(1)
+        break
     banned = []
     for _ in range(40):  # 每輪處理一張地圖
         s = _state(page)
@@ -669,12 +688,10 @@ def main() -> None:
             return
         print("記住的練功地點：", load_spot())
         print("目前位置：", _state(page))
-        if args.shop:
-            go_shop(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot)
-        elif args.heal:
-            go_heal(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot)
-        elif args.go:
-            go_back(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot)
+        trip = go_shop if args.shop else go_heal if args.heal else go_back if args.go else None
+        if trip:
+            with sw.script_lock():  # 監測暫停自己的回中心／買東西，避免兩個程式搶著操作
+                trip(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot)
     finally:
         p.stop()  # 只斷線，不關瀏覽器
 

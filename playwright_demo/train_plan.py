@@ -162,9 +162,10 @@ def main() -> None:
         rows = rank(page, args.lead)
         print(json.dumps(rows[:args.top], ensure_ascii=False, indent=1))
         if args.go and rows:
-            for plan in rows[:3]:  # 走不到就換下一個
-                if go(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, plan):
-                    break
+            with sw.script_lock():  # 監測暫停自己的回中心／買東西，避免兩個程式搶著操作
+                for plan in rows[:3]:  # 走不到就換下一個
+                    if go(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, plan):
+                        break
     finally:
         p.stop()  # 只斷線，不關瀏覽器
 
