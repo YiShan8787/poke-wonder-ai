@@ -33,6 +33,7 @@ BATTLE_WAIT = 60         # 出發前等目前的戰鬥結束最多幾秒
 IDLE_GRACE = 15          # Auto 開在沒有野生寶可夢的地圖（城市）多久後走回練功地
 RETREAT_HP = 0.25        # 練等用的出戰寶可夢 HP 低於這個比例就撤回寶可夢中心
 BATTLE_HOOK = None       # 走路時遇到訓練家對戰的處理函式（story_step 設定；回傳 True＝處理了）
+NO_PATH_WAIT = 8         # 尋路找不到路時持續重試幾秒才算走不到
 # Auto 只准用這些藥（便宜的傷藥＋狀態藥）；厲害傷藥、全滿藥、萬靈藥留給重要戰鬥
 POT_ALLOWED = ["potion", "super_potion", "paralyze_heal", "antidote", "awakening", "burn_heal", "ice_heal"]
 
@@ -238,6 +239,7 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
     start = _state(page)
     m0 = start["peta"]
     stuck, last = 0, None
+    no_path = None
     t0 = time.time()
     while time.time() - t0 < MAP_TIMEOUT:
         s = _state(page)
@@ -274,7 +276,13 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
             if isinstance(nxt, list):
                 break
         if not isinstance(nxt, list):
-            return "blocked"
+            # 找不到路可能只是暫時被擋（野生寶可夢、別的玩家站在窄路上）：持續 NO_PATH_WAIT 秒才算走不到
+            no_path = no_path or time.time()
+            if time.time() - no_path >= NO_PATH_WAIT:
+                return "blocked"
+            time.sleep(0.5)
+            continue
+        no_path = None
         key = KEY.get((nxt[0] - s["x"], nxt[1] - s["y"]))
         if not key:
             time.sleep(0.3)
@@ -553,9 +561,66 @@ def go_shop(page, log, set_auto, dismiss, screenshot=None) -> bool:
     return _back_to_spot(page, log, set_auto, dismiss, screenshot, spot)
 
 
+# ── 幫後排隊員進化 ────────────────────────────────────────────────────────────
+# 遊戲只在「出戰中的寶可夢、不在戰鬥、站著不動」時檢查進化（cekEvolusi，要有 baruNaik 剛升級記號）。
+# 拿學習裝置在後排拿經驗的隊員等級到了也不會進化，所以暫時換牠上場等進化，再換回練等用的出戰寶可夢。
+JS_EVO_CAND = """() => {
+    const g = globalThis.__pwGame, D = g.data;
+    return g.tim.map((m, i) => ({m, i})).filter(({m}) => m.hp > 0 && m.baruNaik && m.pegang !== 'everstone'
+        && (D.spesies(m.dex)?.evolusi || []).some(e => (e.cara === 'level' && m.level >= e.level)
+            || (e.cara === 'syarat' && e.jurus && m.jurus.includes(e.jurus))))
+        .map(({m, i}) => ({i, nama: m.nama, lv: m.level}));
+}"""
+
+
+def evolve_pending(page, log, dismiss) -> list:
+    """等級（或學會指定招式）已達進化條件、在後排的隊員：換上場等進化，最後換回練等用的出戰寶可夢。"""
+    cands = page.evaluate(JS_EVO_CAND)
+    done = []
+    for c in cands:
+        st = page.evaluate("() => { const g = globalThis.__pwGame; return {aktif: g.aktif, urut: g.urutTim()}; }")
+        if c["i"] != st["aktif"]:
+            if c["i"] not in st["urut"]:
+                continue
+            page.keyboard.press(f"Digit{5 + st['urut'].index(c['i'])}")
+            time.sleep(1.0)
+        before = page.evaluate("(i) => globalThis.__pwGame.tim[i].dex", c["i"])
+        t0 = time.time()
+        started = False
+        while time.time() - t0 < 40:
+            ev = page.evaluate("() => !!globalThis.__pwGame.evolusi")
+            started = started or ev
+            if started and not ev:
+                break
+            if not ev and page.evaluate("() => !!globalThis.__pwGame.dialog?.terbuka"):
+                dismiss(page)
+            time.sleep(0.5)
+        time.sleep(1.0)
+        dismiss(page)
+        after = page.evaluate("(i) => ({dex: globalThis.__pwGame.tim[i].dex, nama: globalThis.__pwGame.tim[i].nama})", c["i"])
+        if after["dex"] != before:
+            log(f"  {c['nama']} Lv{c['lv']} 進化成 {after['nama']}！")
+            done.append(after["nama"])
+        else:
+            log(f"  {c['nama']} Lv{c['lv']} 換上場 40 秒內沒有開始進化")
+    if cands:
+        restore_lead(page, log, dismiss)
+    return done
+
+
 def travel(page, log, dismiss, peta: str, x: int | None = None, y: int | None = None) -> bool:
     """跨地圖走到 peta 的 (x, y)（走不到那一格就停在附近；x 為 None 時進到地圖就好）。
     peta = '@pc' 表示最近的寶可夢中心。到了目標地圖回傳 True。"""
+    # 出發前：野生寶可夢的戰鬥先結束（叫回出戰寶可夢，最多等 BATTLE_WAIT 秒）；訓練家戰交給 BATTLE_HOOK
+    t0 = time.time()
+    while time.time() - t0 < BATTLE_WAIT:
+        s = _state(page)
+        if not s or not s["tarung"]:
+            break
+        if BATTLE_HOOK and BATTLE_HOOK(page):
+            continue
+        page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif && !globalThis.__pwGame.tanding) t.panggil(); } catch (e) {} }")
+        time.sleep(1)
     banned = []
     for _ in range(40):  # 每輪處理一張地圖
         s = _state(page)

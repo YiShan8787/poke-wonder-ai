@@ -236,6 +236,65 @@ JS_READY = """() => {
 JS_DISMISS = """() => {
     const g = globalThis.__pwGame, d = g?.dialog;
     if (!d?.terbuka) return false;
+    // 升級想學新招但已經有 4 招（g.lupaJurus）：新招比最弱的招強就學（忘掉最弱的；回復招式保留），否則放棄。
+    // 用遊戲自己的流程：yakinLupaJurus(要忘的格) → 「YA」；放棄：tanyaBerhentiJurus() → 「YA」
+    if (g.lupaJurus?.mon) {
+        const {mon: m, id} = g.lupaJurus, D = g.data;
+        // 最優解：5 種組合（忘掉 4 招其中一招、或不學）各算「整組 4 招」的分數，選最高的。
+        //   進化要的招式 5000（絕對保留）、回復招式 1000、捕捉用的 100% 狀態招式（毒粉／麻痺粉／催眠粉）60、其他狀態 5；
+        //   攻擊招式＝威力×係數×本系×命中（和 Auto 的評分一樣），吸取類 ×1.3；同屬性只有最強的那招算滿分，其他 ×0.4
+        const evoJurus = new Set((D.spesies(m.dex)?.evolusi || []).filter(e => e.jurus).map(e => e.jurus));
+        const nilai = jid => {
+            const j = D.dataJurus(jid);
+            if (!j) return {v: 0};
+            if (evoJurus.has(jid)) return {v: 5000};
+            const ef = j.efek || [];
+            if (ef.some(e => e.jenis === 'pulih' || e.jenis === 'istirahat')) return {v: 1000};
+            if (!j.power || j.kat === 'status') {
+                const tangkap = ef.some(e => e.jenis === 'status' && ['psn', 'tox', 'par', 'slp'].includes(e.status) && (e.peluang ?? 100) >= 100);
+                return {v: tangkap && (j.akurasi || 100) >= 75 ? 60 : 5};
+            }
+            let v = j.power * (j.pengali ?? 1) * (m.tipe.includes(j.tipe) ? 1.5 : 1) * Math.min(1, (j.akurasi || 100) / 100);
+            if (ef.some(e => e.jenis === 'serap')) v *= 1.3;
+            if (ef.some(e => e.jenis === 'amuk')) v *= 0.6;     // 花瓣舞／大鬧一番：用完自己混亂
+            if (ef.some(e => e.jenis === 'rekoil')) v *= 0.85;  // 反作用傷害
+            if (j.diam > 0) v *= 0.6;                           // 破壞光線：用完要休息
+            return {v, tipe: j.tipe};
+        };
+        const skorSet = ids => {
+            const ns = ids.map(nilai), best = {};
+            for (const n of ns) if (n.tipe) best[n.tipe] = Math.max(best[n.tipe] || 0, n.v);
+            const dipakai = {};
+            return ns.reduce((s, n) => {
+                if (!n.tipe) return s + n.v;
+                const full = !dipakai[n.tipe] && n.v === best[n.tipe];
+                if (full) dipakai[n.tipe] = true;
+                return s + (full ? n.v : n.v * 0.4);
+            }, 0);
+        };
+        let worst = -1, bestSkor = skorSet(m.jurus);                       // -1 ＝ 不學（維持原本 4 招）
+        m.jurus.forEach((_, i) => { const ids = [...m.jurus]; ids[i] = id; const s = skorSet(ids); if (s > bestSkor) { bestSkor = s; worst = i; } });
+        const belajar = worst >= 0;
+        const lupaNama = belajar ? D.dataJurus(m.jurus[worst])?.nama : null;
+        globalThis.__pwLearn = {mon: m.nama, baru: D.dataJurus(id)?.nama, lupa: lupaNama};
+        try {
+            if (!d.selesaiKetik || !d.memilih) { d.lanjut(); return true; }   // 文字還在打：先打完
+            const l = (d.pilihan?.daftar || []).map(s => String(s?.teks ?? s));
+            const teks = JSON.stringify(d.halaman || '');
+            if (l.length === m.jurus.length + 1) {                         // 「要忘記哪個招式？」選單（最後一個是「不學」）
+                globalThis.__pwLearnZh = belajar ? l[worst] : null;         // 選單上是中文招式名，確認畫面用它比對
+                d.pilih(belajar ? worst : m.jurus.length);
+            } else if (/確定|Yakin/.test(teks)) {                           // 「會忘記 X 並學會 Y。確定嗎？」
+                const zh = globalThis.__pwLearnZh;
+                d.pilih(belajar && zh && (teks.includes(zh) || teks.includes(lupaNama)) ? 0 : 1);  // 不是要忘的那招就取消重選
+            } else if (/放棄|Berhenti/.test(teks)) {                        // 「要放棄學習 Y 嗎？」
+                d.pilih(belajar ? 1 : 0);
+            } else {
+                d.pilih(d.pilihan?.kursor ?? 0);
+            }
+        } catch (e) { return false; }
+        return true;
+    }
     try { if (d.memilih) d.batal?.(); else g.interaksi(); } catch (e) { return false; }
     return true;
 }"""
@@ -270,6 +329,23 @@ def dismiss_dialogs(page, max_steps: int = 15) -> int:
         n += 1
         time.sleep(0.5)
     return n
+
+
+def handle_learn(page) -> None:
+    """處理「學新招／忘記哪個招式」（JS_DISMISS 裡的最優解），並寫紀錄。"""
+    was_auto = auto_on(page)
+    for _ in range(25):
+        if not page.evaluate("() => !!globalThis.__pwGame?.lupaJurus?.mon"):
+            break
+        page.evaluate(JS_DISMISS)
+        time.sleep(0.6)
+    dismiss_dialogs(page)  # 「1, 2, 和……噗！」等後續對話
+    r = page.evaluate("() => globalThis.__pwLearn || null")
+    if r:
+        log(f"學新招：{r['mon']} " + (f"忘記 {r['lupa']}，學會 {r['baru']}" if r.get("lupa") else f"不學 {r['baru']}（原本 4 招比較好）"))
+        page.evaluate("() => { globalThis.__pwLearn = null; }")
+    if was_auto and not auto_on(page):
+        set_auto(page, True)
 
 
 def set_auto(page, want: bool, tries: int = 10) -> bool:
@@ -567,6 +643,7 @@ _auto_pending = [False]   # 抓完後 Auto 還沒成功開回
 _dex_cooldown: dict[int, float] = {}  # 圖鑑目標沒抓到 → 這個種類暫停到某個時間
 _dex_last = [0.0]                     # 上次圖鑑捕捉結束的時間（DEX_GAP 用）
 SHOP_RETRY = 1800                     # 買球失敗（錢不夠、走不到商店）後隔多久再試
+_evo_at = [time.time() + 60]          # 下次檢查後排隊員進化的時間
 _shop_retry = [0.0]
 DEX_COOLDOWN = 600
 _auto_retry_at = [0.0]
@@ -613,6 +690,36 @@ def keep_awake(ctx, page) -> None:
     except PWError as e:
         log(f"⚠ 遊戲被降速，但切回前景失敗：{str(e).splitlines()[0]}")
     _awake.update(t=time.time(), w=page.evaluate("() => globalThis.__pwGame?.waktuGame ?? null"))
+
+
+IDLE_TRAIN = 600          # 角色 Auto 關著、站著不動超過這麼久（秒）＝掛機閒置 → 去練等
+_idle = {"key": None, "since": 0.0}
+
+JS_IDLE = """() => { const g = globalThis.__pwGame, p = g?.pemain;
+    if (!g || !p || g.layarJudul?.terbuka || !g.jaringan || g.jaringan.status === 'mati' || !g.tim?.length) return null;
+    return {peta: g.peta?.nama, x: p.x, y: p.y, auto: !!g.auto?.aktif, tarung: !!(g.tarung?.aktif || g.tanding)}; }"""
+
+
+def maybe_idle_train(page) -> None:
+    """主線卡住、角色掛機（Auto 關著、10 分鐘沒移動也沒戰鬥）時，用最佳練等地＋出戰寶可夢去練等。"""
+    s = page.evaluate(JS_IDLE)
+    if not s or s["auto"] or s["tarung"]:
+        _idle.update(key=None, since=0.0)
+        return
+    key = (s["peta"], s["x"], s["y"])
+    if key != _idle["key"]:
+        _idle.update(key=key, since=time.time())
+        return
+    if time.time() - _idle["since"] < IDLE_TRAIN:
+        return
+    _idle.update(key=None, since=0.0)
+    rows = train_plan.rank(page)
+    if not rows:
+        log("掛機閒置超過 10 分鐘，但找不到練等地，開 Auto 就地練")
+        set_auto(page, True)
+        return
+    log(f"掛機閒置超過 {IDLE_TRAIN // 60} 分鐘（Auto 關著、沒移動），去練等")
+    train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, rows[0])
 
 
 def maybe_replan(page) -> None:
@@ -680,6 +787,10 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     continue
 
                 retry_auto(page)
+                # 升級學新招（已有 4 招）的畫面一跳出來就處理，不然對話框開著角色不能動、Auto 停住
+                if page.evaluate("() => !!globalThis.__pwGame?.lupaJurus?.mon"):
+                    handle_learn(page)
+                    continue
                 if time.time() - pot_checked > 300:  # 每 5 分鐘確認一次 Auto 只用便宜的藥
                     pot_checked = time.time()
                     return_spot.ensure_pot_limit(page, log)
@@ -695,6 +806,23 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                 # 定期重算最佳練等地（只在 Auto 開著、不在世界王、隊伍沒倒下時）
                 if back and not dry_run and scan["auto"] and not scan["wb"]:
                     maybe_replan(page)
+                # 後排隊員（拿學習裝置的）等級到了：換上場進化，再換回來（每 5 分鐘檢查）
+                if back and not dry_run and scan["auto"] and not scan["wb"] and time.time() >= _evo_at[0]:
+                    _evo_at[0] = time.time() + 300
+                    if page.evaluate(return_spot.JS_EVO_CAND):
+                        log("後排隊員可以進化了：暫時換上場等進化")
+                        set_auto(page, False)
+                        page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif && !globalThis.__pwGame.tanding) t.panggil(); } catch (e) {} }")
+                        t0 = time.time()
+                        while time.time() - t0 < 60 and page.evaluate("() => !!globalThis.__pwGame.tarung?.aktif"):
+                            time.sleep(1)
+                        return_spot.evolve_pending(page, log, dismiss_dialogs)
+                        release_companion(page)
+                        set_auto(page, True)
+                        continue
+                # 掛機閒置（Auto 關著、10 分鐘沒移動、沒戰鬥）→ 去練等
+                if back and not dry_run and not scan["wb"]:
+                    maybe_idle_train(page)
                 # 精靈球（只剩保留給閃光的數量）或解麻藥不夠：去友好商店每次買 10 個，買完走回練功地
                 if back and not dry_run and scan["auto"] and not scan["wb"] \
                         and not (scan.get("tim") or {}).get("pingsan") and time.time() >= _shop_retry[0] \

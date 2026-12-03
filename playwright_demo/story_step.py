@@ -22,6 +22,7 @@
 """
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -31,6 +32,21 @@ if hasattr(sys.stdout, "reconfigure"):
 import return_spot as rs
 
 LV_GAP = 10              # 主力寶可夢要比對手最高等級高這麼多級才去打
+BLOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "story_block.json")
+
+
+def load_blocks() -> dict:
+    """擋路的訓練家（輸過、還沒打贏的）：{npcId: {nama, peta, lawan:[{dex, lv}]}}"""
+    try:
+        with open(BLOCK_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_blocks(b: dict) -> None:
+    with open(BLOCK_FILE, "w", encoding="utf-8") as f:
+        json.dump(b, f, ensure_ascii=False, indent=1)
 STEP_TRIES = 3           # 同一個任務最多試幾次
 BATTLE_TIMEOUT = 600     # 一場對戰最多幾秒
 SKILL_INTERVAL = 1.2
@@ -46,7 +62,8 @@ JS_OBJ = """async () => {
         const a = T.gymTujuan(tj, g.cerita?.keadaanLencana);
         if (a) {
             const tims = a.anggota ? a.anggota.flatMap(m => m.tim || []) : (a.tim || []);
-            gym = {id: a.id, nama: a.nama, ace: a.ace, lvMaks: Math.max(0, ...tims.map(x => x[1] || 0))};
+            gym = {id: a.id, nama: a.nama, ace: a.ace, lvMaks: Math.max(0, ...tims.map(x => x[1] || 0)),
+                   lawan: tims.map(x => ({dex: x[0], lv: x[1]}))};
         }
     } catch (e) {}
     let titik = null;
@@ -55,12 +72,12 @@ JS_OBJ = """async () => {
     const lvTim = t => Math.max(0, ...(t || []).map(m => m.level || (Array.isArray(m) ? m[1] : 0) || 0));
     // 目前地圖上還沒打過的訓練家（走路時可能被搭話開打）
     const pelatih = (g.npc || []).filter(x => x.petarung && x.tim?.length && !g.sudahKalah?.(x))
-        .map(x => ({nama: x.nama, x: x.x, y: x.y, lvMaks: lvTim(x.tim)}));
+        .map(x => ({nama: x.nama, x: x.x, y: x.y, lvMaks: lvTim(x.tim), lawan: x.tim.map(m => ({dex: m.dex, lv: m.level}))}));
     let teks = tj.teks;
     try { teks = T.teksTujuan(g, tj); } catch (e) {}
     return {teks, peta: tj.peta || g.peta.nama, x: tj.x ?? null, y: tj.y ?? null, npc: tj.npc || null,
             npcAda: n ? {nama: n.nama, x: n.x, y: n.y, petarung: !!n.petarung, lvMaks: lvTim(n.tim),
-                         kalah: !!g.sudahKalah?.(n)} : null,
+                         kalah: !!g.sudahKalah?.(n), lawan: (n.tim || []).map(m => ({dex: m.dex, lv: m.level}))} : null,
             gym, titik, here: g.peta.nama, judul: g.judulPeta?.(tj.peta || g.peta.nama),
             pelatih, lvUtama: Math.max(0, ...g.tim.map(m => m.level)),
             utama: (g.tim.reduce((a, m) => (!a || m.level > a.level ? m : a), null) || {}).nama};
@@ -94,7 +111,9 @@ JS_BATTLE = """() => {
             lvUtama: Math.max(0, ...g.tim.map(x => x.level)),
             hp: m?.hp ?? 0, maks: m?.stat?.hp || 1,
             tim: g.tim.map((x, i) => ({i, nama: x.nama, lv: x.level, hp: x.hp})),
-            lawan: T.mon ? {nama: T.mon.nama, lv: T.mon.level, hp: T.mon.hp} : null,
+            lawan: T.mon ? {nama: T.mon.nama, dex: T.mon.dex, lv: T.mon.level, hp: T.mon.hp, tipe: T.mon.tipe} : null,
+            npcTim: (T.npc?.tim || []).map(x => ({dex: x.dex, lv: x.level})),
+            npcId: T.npc?.idCerita || T.npc?.id || T.npc?.nama, peta: g.peta?.nama,
             sisa: (T.sisa || []).filter(Boolean).length, dialog: !!g.dialog?.terbuka};
 }"""
 
@@ -114,12 +133,63 @@ JS_SLOTS = """() => {
     return {best, heal};
 }"""
 
+# 隊伍每一隻對上對手隊伍的屬性評分：(最好的攻擊招式 威力×係數×本系×相剋) ÷ (對手屬性打牠的最大倍率)，對每隻對手平均。
+# 例：霸王花對大嘴蝠：草招式 ×0.25、被飛行 ×2 → 很低；白海獅對大嘴蝠：冰 ×2、普通 → 很高
+JS_MATCH = """(foes) => {
+    const g = globalThis.__pwGame, D = g.data;
+    const ft = foes.map(f => ({...f, tipe: f.tipe || D.spesies(f.dex)?.tipe || []}));
+    const maxLv = Math.max(0, ...ft.map(f => f.lv || 0));
+    return g.tim.map((m, i) => {
+        const mv = m.jurus.map(id => D.dataJurus(id)).filter(j => j && j.power && j.kat !== 'status');
+        let s = 0;
+        for (const f of ft) {
+            const atk = Math.max(0, ...mv.map(j => j.power * (j.pengali ?? 1) * (m.tipe.includes(j.tipe) ? 1.5 : 1) * D.efektif(j.tipe, f.tipe)));
+            const def = Math.max(0.25, ...f.tipe.map(t => D.efektif(t, m.tipe)));
+            s += atk / def;
+        }
+        return {i, nama: m.nama, lv: m.level, hp: m.hp, skor: Math.round(ft.length ? s / ft.length : 0), gap: m.level - maxLv};
+    }).sort((a, b) => b.skor - a.skor);
+}"""
+
 KEY_TO = {(1, 0): "ArrowRight", (-1, 0): "ArrowLeft", (0, 1): "ArrowDown", (0, -1): "ArrowUp"}
 
 
+def plan_fight(page, foes: list) -> dict:
+    """依屬性挑出戰寶可夢。回傳 {pick: 出戰的, train: 要練的（沒人夠格時）, rows: 全隊評分}。
+    夠格＝比對手最高等級高 LV_GAP 級以上、沒倒下、屬性評分至少是全隊最好的一半；夠格的裡面挑評分最高的。
+    沒人夠格就練「屬性評分×等級」最高的那隻（打得動、又不用從太低練起）。"""
+    rows = page.evaluate(JS_MATCH, foes) if foes else []
+    if not rows:
+        return {"pick": None, "train": None, "rows": []}
+    best = rows[0]["skor"] or 1
+    ok = [r for r in rows if r["gap"] >= LV_GAP and r["hp"] > 0 and r["skor"] >= best * 0.5]
+    if ok:
+        return {"pick": ok[0], "train": None, "rows": rows}
+    return {"pick": None, "train": max(rows, key=lambda r: r["skor"] * r["lv"]), "rows": rows}
+
+
+def switch_active(page, ti: int) -> bool:
+    """把出戰換成隊伍第 ti 隻（技能鍵 5–8）。"""
+    st = page.evaluate("() => { const g = globalThis.__pwGame; return {aktif: g.aktif, urut: g.urutTim()}; }")
+    if st["aktif"] == ti:
+        return True
+    if ti not in st["urut"]:
+        return False
+    page.keyboard.press(f"Digit{5 + st['urut'].index(ti)}")
+    time.sleep(0.8)
+    return page.evaluate("() => globalThis.__pwGame.aktif") == ti
+
+
 def talk_through(page, max_steps: int = 40) -> int:
+    import shiny_watch as sw
     n = 0
-    while n < max_steps and page.evaluate(JS_TALK):
+    while n < max_steps:
+        # 升級想學新招（已有 4 招）：交給 shiny_watch 的處理（新招比最弱的強就學，否則放棄）
+        if page.evaluate("() => !!globalThis.__pwGame.lupaJurus"):
+            if not page.evaluate(sw.JS_DISMISS):
+                break
+        elif not page.evaluate(JS_TALK):
+            break
         n += 1
         time.sleep(0.6)
     return n
@@ -131,6 +201,7 @@ def fight(page, log) -> str:
     if not st:
         return "menang"
     log(f"  對戰：{st['npc']}（剩 {st['sisa']} 隻）")
+    page.evaluate("() => { globalThis.__pwFoe = globalThis.__pwGame.tanding?.npc || null; }")
     t0 = time.time()
     last = 0.0
     while time.time() - t0 < BATTLE_TIMEOUT:
@@ -142,15 +213,18 @@ def fight(page, log) -> str:
             time.sleep(0.5)
             continue
         if st["hp"] <= 0:
-            alive = sorted((m for m in st["tim"] if m["hp"] > 0 and m["i"] != st["aktif"]), key=lambda m: -m["lv"])
+            # 換對目前這隻對手屬性最有利的（評分×等級），不是單純等級最高的
+            foe = [st["lawan"]] if st.get("lawan") else st.get("npcTim") or []
+            rows = page.evaluate(JS_MATCH, foe) if foe else []
+            alive = [r for r in rows if r["hp"] > 0 and r["i"] != st["aktif"]] or \
+                [{"i": m["i"], "nama": m["nama"], "lv": m["lv"], "skor": 1} for m in st["tim"] if m["hp"] > 0 and m["i"] != st["aktif"]]
             if not alive:
                 time.sleep(1)
                 continue
-            nxt = alive[0]
-            if nxt["i"] in st["urut"]:
-                page.keyboard.press(f"Digit{5 + st['urut'].index(nxt['i'])}")
+            nxt = max(alive, key=lambda r: r["skor"] * r["lv"])
+            if switch_active(page, nxt["i"]):
                 log(f"  換 {nxt['nama']} Lv{nxt['lv']}")
-            time.sleep(1)
+            time.sleep(0.5)
             continue
         if time.time() - last >= SKILL_INTERVAL:
             sl = page.evaluate(JS_SLOTS) or {}
@@ -160,8 +234,9 @@ def fight(page, log) -> str:
             last = time.time()
         time.sleep(0.3)
     talk_through(page)
-    alive = page.evaluate("() => globalThis.__pwGame.tim.some(m => m.hp > 0)")
-    return "menang" if alive else "kalah"
+    # 輸了會被送回寶可夢中心、隊伍回滿，所以不能看 HP；看這個訓練家有沒有被打敗
+    won = page.evaluate("() => { const g = globalThis.__pwGame, n = globalThis.__pwFoe; return !!(n && g.sudahKalah?.(n)); }")
+    return "menang" if won else "kalah"
 
 
 def approach_npc(page, log, npc_id: str, dismiss) -> bool:
@@ -187,6 +262,16 @@ def approach_npc(page, log, npc_id: str, dismiss) -> bool:
     page.evaluate(JS_INTERACT)
     time.sleep(0.8)
     return True
+
+
+def obj_foes(obj: dict) -> tuple[list, str]:
+    """任務的對手隊伍：道館／聯盟、或任務 NPC 是還沒打過的訓練家。"""
+    if obj.get("gym"):
+        return obj["gym"].get("lawan") or [], obj["gym"]["nama"]
+    n = obj.get("npcAda")
+    if n and n["petarung"] and not n["kalah"]:
+        return n.get("lawan") or [], n["nama"]
+    return [], ""
 
 
 def need_training(obj: dict) -> tuple[int, str] | None:
@@ -215,16 +300,30 @@ def run(page, log, set_auto, dismiss, screenshot, steps: int) -> str:
     flag = {"latih": False, "kalah": False}
 
     def on_battle(pg) -> bool:
-        """走路途中被訓練家搭話：打完；對手跟主力差不到 LV_GAP 級的話，之後去練等。"""
+        """走路途中被訓練家搭話：換上屬性最有利的寶可夢打完；沒有夠格的（差不到 LV_GAP 級）就之後去練等。"""
         st = pg.evaluate(JS_BATTLE)
         if not st:
             return False
-        if st["lvUtama"] - st["npcLvMaks"] < LV_GAP:
-            log(f"  ⚠ {st['npc']} 最高 Lv{st['npcLvMaks']}，主力 Lv{st['lvUtama']}，差不到 {LV_GAP} 級（已經開打，先打完）")
-            flag["latih"] = True
+        plan = plan_fight(pg, st["npcTim"])
+        if plan["pick"]:
+            if plan["pick"]["i"] != st["aktif"] and switch_active(pg, plan["pick"]["i"]):
+                log(f"  出戰換成 {plan['pick']['nama']} Lv{plan['pick']['lv']}（屬性最有利）")
+        elif plan["train"]:
+            t = plan["train"]
+            log(f"  ⚠ {st['npc']} 最高 Lv{st['npcLvMaks']}，沒有夠格的寶可夢（已經開打，先打完），之後練 {t['nama']}")
+            flag["latih"] = t["nama"]
+            if t["hp"] > 0:
+                switch_active(pg, t["i"])
         r = fight(pg, log)
         log(f"  對戰結果：{'贏了' if r == 'menang' else '輸了'}")
         flag["kalah"] = flag["kalah"] or r == "kalah"
+        # 記住擋路的訓練家：輸了就記下他的隊伍（下次出發前先檢查），贏了就刪掉
+        blocks = load_blocks()
+        if r == "kalah" and st.get("npcId"):
+            blocks[st["npcId"]] = {"nama": st["npc"], "peta": st.get("peta"), "lawan": st["npcTim"]}
+        else:
+            blocks.pop(st.get("npcId"), None)
+        save_blocks(blocks)
         return True
 
     rs.BATTLE_HOOK = on_battle
@@ -242,9 +341,8 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
         if flag["kalah"]:
             return "kalah"
         if flag["latih"]:
-            obj = page.evaluate(JS_OBJ) or {}
-            log("  遇到的訓練家跟主力等級太接近 → 先去練等")
-            go_train(page, log, set_auto, dismiss, screenshot, obj.get("utama", ""))
+            log(f"  遇到的訓練家沒有夠格的寶可夢能打 → 先去練 {flag['latih']}")
+            go_train(page, log, set_auto, dismiss, screenshot, flag["latih"])
             return "train"
         obj = page.evaluate(JS_OBJ)
         if not obj:
@@ -257,12 +355,28 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
             log(f"  同一個任務試了 {STEP_TRIES} 次都沒有進展，停下：{obj['teks']}")
             return "stuck"
         log(f"劇情：{obj['teks']}（目標 {obj['judul']}{'、NPC ' + obj['npc'] if obj['npc'] else ''}）")
-        nt = need_training(obj)
-        if nt:
-            lv, who = nt
-            log(f"  {who} 最高 Lv{lv}，主力 {obj['utama']} Lv{obj['lvUtama']}，差不到 {LV_GAP} 級 → 先去練等")
-            go_train(page, log, set_auto, dismiss, screenshot, obj["utama"])
-            return "train"
+        foes, who = obj_foes(obj)
+        # 之前輸過的擋路訓練家（例如紫苑鎮往狩獵地帶出口前的地痞）：沒有能打贏的就先練等
+        for bid, blk in load_blocks().items():
+            bplan = plan_fight(page, blk["lawan"])
+            if bplan["train"]:
+                t = bplan["train"]
+                blv = max(f["lv"] for f in blk["lawan"])
+                log(f"  擋路的 {blk['nama']}（{blk.get('peta')}，最高 Lv{blv}）還打不贏 → 先練 {t['nama']} Lv{t['lv']}"
+                    f"（要練到 Lv{blv + LV_GAP}）")
+                go_train(page, log, set_auto, dismiss, screenshot, t["nama"])
+                return "train"
+        if foes:
+            plan = plan_fight(page, foes)
+            lv = max(f["lv"] for f in foes)
+            if plan["train"]:
+                t = plan["train"]
+                log(f"  {who} 最高 Lv{lv}，沒有屬性合適又高 {LV_GAP} 級以上的寶可夢 → 先練 {t['nama']} Lv{t['lv']}"
+                    f"（要練到 Lv{lv + LV_GAP}）")
+                go_train(page, log, set_auto, dismiss, screenshot, t["nama"])
+                return "train"
+            if plan["pick"] and switch_active(page, plan["pick"]["i"]):
+                log(f"  對 {who}（最高 Lv{lv}）派 {plan['pick']['nama']} Lv{plan['pick']['lv']}（屬性評分 {plan['pick']['skor']}）")
         if obj["here"] != obj["peta"]:
             if not rs.travel(page, log, dismiss, obj["peta"]):
                 log("  走不到任務地圖（可能要坐船或需要特殊道具）")
@@ -304,12 +418,24 @@ def main() -> None:
             print(json.dumps({"hasil": "error", "pesan": "遊戲沒有登入（在標題畫面）"}, ensure_ascii=False))
             return
         obj = page.evaluate(JS_OBJ)
-        nt = need_training(obj) if obj else None
-        print(json.dumps({"tujuan": obj, "perluLatihan": nt}, ensure_ascii=False, indent=1))
+        foes, who = obj_foes(obj) if obj else ([], "")
+        plan = plan_fight(page, foes) if foes else None
+        blocks = {bid: {**b, "rencana": plan_fight(page, b["lawan"])} for bid, b in load_blocks().items()}
+        for b in blocks.values():
+            b["rencana"].pop("rows", None)
+        if plan:
+            plan.pop("rows", None)
+        print(json.dumps({"tujuan": obj, "lawanTugas": who or None, "rencana": plan, "penghalang": blocks},
+                         ensure_ascii=False, indent=1))
         if args.go:
             r = run(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, args.steps)
-            if r not in ("train",):
-                sw.set_auto(page, True)  # 停下來就開 Auto 練等，監測會照常運作
+            if r in ("blocked", "stuck"):
+                # 主線進行不下去：不要停在原地，用 poke-wonder 的練等（最佳練等地＋出戰寶可夢）先練等
+                sw.log(f"  劇情進行不下去（{r}），改去練等")
+                o = page.evaluate(JS_OBJ) or {}
+                go_train(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, o.get("utama", ""))
+            elif r != "train":
+                sw.set_auto(page, True)  # 停下來就開 Auto，監測會照常運作
             print(json.dumps({"hasil": r}, ensure_ascii=False))
     finally:
         p.stop()  # 只斷線，不關瀏覽器
