@@ -30,6 +30,7 @@ MAP_TIMEOUT = 180        # 每張地圖最多走幾秒
 STUCK_STEPS = 15         # 連續幾步沒動就算卡住
 FAINT_GRACE = 5          # 看到有寶可夢倒下後等幾秒（且不在戰鬥中）才出發去中心
 BATTLE_WAIT = 60         # 出發前等目前的戰鬥結束最多幾秒
+IDLE_GRACE = 15          # Auto 開在沒有野生寶可夢的地圖（城市）多久後走回練功地
 
 JS_PLACE = """() => {
     const g = globalThis.__pwGame, p = g?.pemain;
@@ -39,6 +40,9 @@ JS_PLACE = """() => {
             liar: (g.peta.pokemonLiar || []).length, judul: g.judulPeta?.(g.peta.nama) || g.peta.nama,
             gerak: !!p.bergerak, sibuk: !!g.sibuk, tarung: !!g.tarung?.aktif,
             pingsan: (g.tim || []).filter(m => m && m.hp <= 0).length,
+            lead: (m => m && {pribadi: m.pribadi, nama: m.nama, dex: m.dex})(g.tim?.[g.aktif]),
+            tim: (g.tim || []).map(m => ({pribadi: m.pribadi, hp: m.hp})),
+            ring: g.auto?.ringkasan?.alasan || null,   // Auto 停下的原因（已翻譯的文字）
             event: !!(g.lms?.aktif || g.wop?.aktif)};
 }"""
 
@@ -48,8 +52,9 @@ JS_ROUTE = """([from, to, banned]) => {
     const prop = (o, k) => (o.properties || []).find(q => q.name === k)?.value;
     const bad = new Set(banned || []);
     const exits = m => (P[m]?.objek || []).filter(o => (o.type === 'pintu' || o.type === 'keluar') && P[prop(o, 'ke_map')]);
-    // to = '@pc'：最近的寶可夢中心
-    const goal = m => to === '@pc' ? P[m]?.prop?.ruang === 'pokecenter' : m === to;
+    // to = '@pc'：最近的寶可夢中心；'@mart'：最近的友好商店
+    const goal = m => to === '@pc' ? P[m]?.prop?.ruang === 'pokecenter'
+        : to === '@mart' ? P[m]?.prop?.ruang === 'pokemart' : m === to;
     const prev = new Map([[from, null]]), q = [from];
     let end = null;
     while (q.length) {
@@ -119,6 +124,8 @@ class Watcher:
         self.pending = False      # 被送回中心、還沒走回去
         self.retry_at = 0.0
         self.faint_since = None   # 第一次看到有寶可夢倒下的時間
+        self.idle_since = None    # 第一次看到 Auto 開在沒有野生寶可夢的地圖的時間
+        self.last_auto_out = 0.0  # 最後一次看到在野外開著 Auto 的時間
 
     def observe(self, page, wb_active: bool) -> str | None:
         s = page.evaluate(JS_PLACE)
@@ -128,18 +135,42 @@ class Watcher:
         t = s["titik"]
         if s["auto"] and t and not in_pc and not wb_active and not s["event"] and s["liar"] > 0 \
                 and t.get("peta") == s["peta"]:
-            spot = load_spot()
-            if not spot or (spot["peta"], spot["x"], spot["y"]) != (t["peta"], t["x"], t["y"]):
-                save_spot({"peta": t["peta"], "x": t["x"], "y": t["y"], "judul": s["judul"],
-                           "t": time.strftime("%Y-%m-%d %H:%M:%S")})
+            spot = load_spot() or {}
+            new = {"peta": t["peta"], "x": t["x"], "y": t["y"], "judul": s["judul"]}
+            # 出戰的寶可夢：隊伍沒有倒下的才記（倒下時 Auto／世界王會自動換別隻，那不是使用者選的）
+            if s["lead"] and not s["pingsan"] and not s["tarung"]:
+                new["lead"] = s["lead"]
+            elif spot.get("lead"):
+                new["lead"] = spot["lead"]
+            if any(spot.get(k) != v for k, v in new.items()):
+                save_spot({**new, "t": time.strftime("%Y-%m-%d %H:%M:%S")})
         p = self.prev
         self.prev = s
         if wb_active or s["event"]:
             self.faint_since = None
             return None
         cooling = time.time() < self.retry_at
+        spot0 = load_spot() or {}
+        lead_id = (spot0.get("lead") or {}).get("pribadi")
+        lead_hp = next((m["hp"] for m in s["tim"] if m["pribadi"] == lead_id), None)
+        if not in_pc and s["auto"] and s["liar"] > 0:
+            self.last_auto_out = time.time()
         if not in_pc:
             self.pending = False
+            # 練等用的出戰寶可夢倒下：馬上出發回復，不要讓 Auto 把弱的隊友一隻隻換上去送死
+            if s["auto"] and lead_hp is not None and lead_hp <= 0 and not cooling:
+                self.faint_since = None
+                return "heal"
+            # Auto 開著卻在沒有野生寶可夢的地圖（世界王結束傳回城市）：持續一陣子就走回練功地
+            spot = load_spot()
+            if s["auto"] and not s["liar"] and not s["pingsan"] and spot and spot["peta"] != s["peta"] \
+                    and not s["tarung"]:
+                self.idle_since = self.idle_since or time.time()
+                if time.time() - self.idle_since >= IDLE_GRACE and not cooling:
+                    self.idle_since = None
+                    return "back"
+            else:
+                self.idle_since = None
             # 有寶可夢倒下（還沒全倒）：Auto 開著時才處理（使用者手動玩時不插手），等戰鬥空檔、持續幾秒才出發
             if s["pingsan"] and s["auto"]:
                 self.faint_since = self.faint_since or time.time()
@@ -150,7 +181,12 @@ class Watcher:
                 self.faint_since = None
             return None
         self.faint_since = None
-        if s["auto"] or (p and p["auto"] and p["ruang"] != "pokecenter"):
+        # 被送回中心：Auto 開著（世界王傳回）、上一刻還在野外開 Auto、Auto 停下原因是全倒，
+        # 或 90 秒內還在野外開 Auto 且不是因為使用者移動而停（全倒時 Auto 會先停，再被送回中心）
+        faint_txt = s["ring"] and ("倒下" in s["ring"] or "pingsan" in s["ring"])
+        moved_txt = s["ring"] and ("移動" in s["ring"] or "bergerak" in s["ring"])
+        if s["auto"] or (p and p["auto"] and p["ruang"] != "pokecenter") or faint_txt \
+                or (time.time() - self.last_auto_out < 90 and not moved_txt):
             self.pending = True
         spot = load_spot()
         return "back" if self.pending and spot and spot["peta"] != s["peta"] and not cooling else None
@@ -258,7 +294,42 @@ def go_back(page, log, set_auto, dismiss, screenshot=None) -> bool:
         time.sleep(1)
         dismiss(page)
         log(f"  在寶可夢中心回復：{r}")
+    restore_lead(page, log, dismiss)  # 出發前就換回出戰寶可夢，路上的野生寶可夢由牠打
     return _back_to_spot(page, log, set_auto, dismiss, screenshot, spot)
+
+
+JS_PARTY = """() => { const g = globalThis.__pwGame;
+    return {aktif: g.aktif, urut: g.urutTim(),
+            tim: g.tim.map((m, i) => ({i, pribadi: m.pribadi, nama: m.nama, lv: m.level, hp: m.hp}))}; }"""
+
+
+def restore_lead(page, log, dismiss=None) -> bool | None:
+    """把出戰寶可夢換回練等時的那隻（train_spot.json 的 lead）。用遊戲的 5–8 鍵（依 urutTim 順序）。
+    回傳 True 換好／本來就是、False 換不了、None 沒有記錄。"""
+    lead = (load_spot() or {}).get("lead")
+    if not lead:
+        return None
+    for _ in range(3):
+        if dismiss:
+            dismiss(page)
+        p = page.evaluate(JS_PARTY)
+        m = next((m for m in p["tim"] if m["pribadi"] == lead["pribadi"]), None)
+        if not m:
+            log(f"  出戰寶可夢 {lead['nama']} 不在隊伍中，不換")
+            return False
+        if p["aktif"] == m["i"]:
+            return True
+        if m["hp"] <= 0 or m["i"] not in p["urut"]:
+            log(f"  {lead['nama']} 倒下中，暫時換不回出戰")
+            return False
+        cur = p["tim"][p["aktif"]]["nama"] if 0 <= p["aktif"] < len(p["tim"]) else "?"
+        page.keyboard.press(f"Digit{5 + p['urut'].index(m['i'])}")
+        time.sleep(0.8)
+        if page.evaluate(JS_PARTY)["aktif"] == m["i"]:
+            log(f"  出戰寶可夢換回 {m['nama']} Lv{m['lv']}（原本是 {cur}）")
+            return True
+    log(f"  ⚠ 出戰寶可夢換不回 {lead['nama']}")
+    return False
 
 
 def _back_to_spot(page, log, set_auto, dismiss, screenshot, spot) -> bool:
@@ -266,6 +337,7 @@ def _back_to_spot(page, log, set_auto, dismiss, screenshot, spot) -> bool:
         log("  回練功地失敗，停在原地（Auto 維持關閉）")
         return False
     s = _state(page)
+    restore_lead(page, log, dismiss)
     ok = set_auto(page, True)
     log(f"  回到 {s['judul']} ({s['x']},{s['y']})；Auto {'已開回' if ok else '開不起來'}")
     if screenshot:
@@ -277,18 +349,22 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
     """隊伍有寶可夢倒下：關 Auto → 等戰鬥結束 → 走到最近的寶可夢中心回復 → 走回練功地點 → 開 Auto。"""
     s = _state(page)
     spot = load_spot()
-    if s["titik"] and s["titik"].get("peta") == s["peta"] and s["ruang"] != "pokecenter":
-        spot = {"peta": s["peta"], "x": s["titik"]["x"], "y": s["titik"]["y"], "judul": s["judul"],
-                "t": time.strftime("%Y-%m-%d %H:%M:%S")}
+    # 目前的 Auto 位置是練功地（有野生寶可夢的地圖）才更新；世界王傳回城市時不要把城市記成練功地
+    if s["titik"] and s["titik"].get("peta") == s["peta"] and s["ruang"] != "pokecenter" and s["liar"] > 0:
+        spot = {**(spot or {}), "peta": s["peta"], "x": s["titik"]["x"], "y": s["titik"]["y"],
+                "judul": s["judul"], "t": time.strftime("%Y-%m-%d %H:%M:%S")}
         save_spot(spot)
     log(f"去中心回復：{s['pingsan']} 隻寶可夢倒下，目前在 {s['judul']} ({s['x']},{s['y']})")
     set_auto(page, False)
+    # 叫回場上的寶可夢（練等用的倒下後 Auto 換上的弱隊友），不再戰鬥
+    page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif) t.panggil(); } catch (e) {} }")
     dismiss(page)
     t0 = time.time()
     while time.time() - t0 < BATTLE_WAIT and (_state(page) or {}).get("tarung"):
         time.sleep(1)
     if s["ruang"] != "pokecenter" and not travel(page, log, dismiss, "@pc"):
         log("  走不到寶可夢中心，就地開回 Auto")
+        restore_lead(page, log, dismiss)
         set_auto(page, True)
         return False
     r = page.evaluate(JS_HEAL)
@@ -296,8 +372,89 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
     dismiss(page)
     s = _state(page)
     log(f"  在 {s['judul']}（{s['peta']}）回復：{r}，倒下 {s['pingsan']} 隻")
+    restore_lead(page, log, dismiss)  # 出發前就換回出戰寶可夢
     if not spot:
         log("  沒有記住的練功地點，停在中心")
+        return False
+    return _back_to_spot(page, log, set_auto, dismiss, screenshot, spot)
+
+
+# ── 買精靈球 ──────────────────────────────────────────────────────────────────
+
+BALL_BUY_N = 10          # 每次買 10 顆（買 10 顆送 1 顆紀念球）
+BALL_TARGET = 35         # 買到精靈球至少這麼多顆
+MONEY_KEEP = 10000       # 買完至少留這麼多錢
+
+# 目前所在商店的店員與商品（等同跟店員講話打開的商店：stokToko 是遊戲開商店時用的同一個函式）
+JS_MART = """async () => {
+    const g = globalThis.__pwGame, T = await import('/src/data/toko.js');
+    const lenc = Number.isFinite(g.lencana) ? g.lencana : T.jumlahLencana(g.cerita);
+    const npcs = g.peta?.npc || g.npc || [];
+    for (const n of (Array.isArray(npcs) ? npcs : Object.values(npcs))) {
+        if (n?.layanan !== 'toko') continue;
+        const id = n.toko || g.peta.nama;
+        const stok = T.stokToko(g.aset, g.infoItem.bind(g), id, lenc, g.cerita);
+        const pb = stok.find(s => s.id === 'poke_ball');
+        if (pb) return {id, x: n.x, y: n.y, harga: pb.harga};
+    }
+    return null;
+}"""
+
+# 買 n 顆精靈球：遊戲的 beliServer（在購買畫面按「YA」時呼叫的同一個函式）
+JS_BUY_BALLS = """async (n) => {
+    const g = globalThis.__pwGame, T = await import('/src/data/toko.js');
+    const lenc = Number.isFinite(g.lencana) ? g.lencana : T.jumlahLencana(g.cerita);
+    const npcs = g.peta?.npc || g.npc || [];
+    const npc = (Array.isArray(npcs) ? npcs : Object.values(npcs)).find(x => x?.layanan === 'toko');
+    if (!npc) return {ok: false, pesan: 'no-clerk'};
+    const id = npc.toko || g.peta.nama;
+    const stok = T.stokToko(g.aset, g.infoItem.bind(g), id, lenc, g.cerita);
+    const r = await T.beliServer(g, 'poke_ball', n, stok, id);
+    return {...r, poke: g.bola?.poke, uang: g.uang};
+}"""
+
+JS_BALLS = "() => ({poke: globalThis.__pwGame.bola?.poke ?? 0, uang: globalThis.__pwGame.uang ?? 0})"
+
+
+def go_shop(page, log, set_auto, dismiss, screenshot=None) -> bool:
+    """精靈球不夠：走到最近的友好商店，每次買 10 顆（送 1 顆紀念球）買到 BALL_TARGET 顆，再走回練功地點開 Auto。"""
+    b = page.evaluate(JS_BALLS)
+    log(f"買精靈球：剩 {b['poke']} 顆，錢 ¥{b['uang']:,}")
+    if b["uang"] - 2000 < MONEY_KEEP:
+        log(f"  錢不夠（買完要留 ¥{MONEY_KEEP:,}），不買")
+        return False
+    set_auto(page, False)
+    dismiss(page)
+    restore_lead(page, log, dismiss)  # 路上的野生寶可夢由練等用的出戰寶可夢打
+    if not travel(page, log, dismiss, "@mart"):
+        log("  走不到友好商店")
+        spot = load_spot()
+        if spot and _state(page)["peta"] == spot["peta"]:
+            set_auto(page, True)
+        return False
+    mart = page.evaluate(JS_MART)
+    if not mart:
+        log("  這家店沒有賣精靈球")
+    else:
+        _walk_map(page, _near(mart["x"], mart["y"] + 2, 1), None, dismiss)  # 走到櫃台前
+        bought = 0
+        while True:
+            b = page.evaluate(JS_BALLS)
+            if b["poke"] >= BALL_TARGET or b["uang"] - mart["harga"] * BALL_BUY_N < MONEY_KEEP:
+                break
+            r = page.evaluate(JS_BUY_BALLS, BALL_BUY_N)
+            dismiss(page)
+            if not r.get("ok"):
+                log(f"  購買失敗：{r.get('pesan')}")
+                break
+            bought += 1
+            log(f"  買了精靈球 ×{BALL_BUY_N}（¥{r.get('total'):,}）{'，送 ' + str(r.get('bonus')) if r.get('bonus') else ''}"
+                f"；現在 {r.get('poke')} 顆，剩 ¥{r.get('uang'):,}")
+            time.sleep(0.8)
+        if not bought:
+            log("  沒有買（錢不夠或已經夠了）")
+    spot = load_spot()
+    if not spot:
         return False
     return _back_to_spot(page, log, set_auto, dismiss, screenshot, spot)
 
@@ -308,7 +465,8 @@ def travel(page, log, dismiss, peta: str, x: int | None = None, y: int | None = 
     banned = []
     for _ in range(40):  # 每輪處理一張地圖
         s = _state(page)
-        if s["peta"] == peta or (peta == "@pc" and s["ruang"] == "pokecenter"):
+        if s["peta"] == peta or (peta == "@pc" and s["ruang"] == "pokecenter") \
+                or (peta == "@mart" and s["ruang"] == "pokemart"):
             if x is None:
                 return True
             r = _walk_map(page, [(x, y)], None, dismiss)  # 先走原本那一格
@@ -338,6 +496,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="回到練功地點")
     ap.add_argument("--go", action="store_true", help="現在就回復並走回練功地點")
     ap.add_argument("--heal", action="store_true", help="現在就去最近的寶可夢中心回復，再走回練功地點")
+    ap.add_argument("--shop", action="store_true", help="現在就去友好商店買精靈球（每次 10 顆），再走回練功地點")
     args = ap.parse_args()
     from playwright.sync_api import sync_playwright
     import shiny_watch as sw
@@ -351,7 +510,9 @@ def main() -> None:
             return
         print("記住的練功地點：", load_spot())
         print("目前位置：", _state(page))
-        if args.heal:
+        if args.shop:
+            go_shop(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot)
+        elif args.heal:
             go_heal(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot)
         elif args.go:
             go_back(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot)

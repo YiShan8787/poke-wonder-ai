@@ -28,6 +28,7 @@ if hasattr(sys.stdout, "reconfigure"):
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import sync_playwright
 
+import return_spot
 import shiny_watch as sw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -79,8 +80,23 @@ JS_ENGAGE = """() => {
     return p.target === boss ? 'engaged' : 'tried';
 }"""
 
-SKILL_KEY = 1           # 戰鬥中一律按 1 號技能（霸王花是「吸取」）
+SKILL_KEY = 1           # 找不到攻擊招式時按的技能鍵
 SKILL_INTERVAL = 1.2    # 按技能的間隔（秒）；冷卻中遊戲會自己忽略
+
+# 出戰寶可夢評分最高的攻擊招式是第幾格（1–4）。評分＝威力×係數×本系 1.5×命中，和遊戲 Auto 的算法一樣；
+# 不看招式順序，所以換招、換出戰寶可夢都會自動跟著變（霸王花：終極吸取）
+JS_BEST_SLOT = """() => {
+    const g = globalThis.__pwGame, m = g.tim[g.aktif];
+    if (!m) return null;
+    let best = null;
+    m.jurus.forEach((id, i) => {
+        const j = g.data.dataJurus(id);
+        if (!j || !j.power || j.kat === 'status') return;
+        const v = j.power * (j.pengali ?? 1) * (m.tipe.includes(j.tipe) ? 1.5 : 1) * Math.min(1, (j.akurasi || 100) / 100);
+        if (!best || v > best.v) best = {slot: i + 1, v, nama: j.nama};
+    });
+    return best;
+}"""
 
 # 出戰寶可夢與隊伍狀態
 JS_PARTY = """() => {
@@ -169,6 +185,7 @@ def fight(page) -> None:
     """在場地中，直到世界王結束：攻擊世界王、持續按 1 號技能、倒下就換寶可夢。"""
     last_engage = last_skill = last_switch = 0.0
     presses = 0
+    used = {}  # 每隻出戰寶可夢用哪一招（只記一次 log）
     while True:
         st = wb_state(page)
         if not st["diArena"]:
@@ -191,11 +208,16 @@ def fight(page) -> None:
                 log(f"  攻擊世界王：{r}")
             last_engage = time.time()
         if boss_alive and time.time() - last_skill > SKILL_INTERVAL:
-            page.keyboard.press(f"Digit{SKILL_KEY}")
+            best = page.evaluate(JS_BEST_SLOT)
+            key = best["slot"] if best else SKILL_KEY
+            if best and used.get(party["nama"]) != best["nama"]:
+                used[party["nama"]] = best["nama"]
+                log(f"  {party['nama']} 用 {key} 號技能 {best['nama']}")
+            page.keyboard.press(f"Digit{key}")
             last_skill = time.time()
             presses += 1
         time.sleep(0.4)
-    log(f"  本場按了 {SKILL_KEY} 號技能 {presses} 次")
+    log(f"  本場按了技能 {presses} 次")
 
 
 def log_result(page) -> None:
@@ -259,6 +281,8 @@ def handle_event(page) -> None:
     finally:
         try:
             go_back(page)
+            # 世界王中倒下會換別隻出戰；回來後換回練等時的出戰寶可夢（倒下中就等回復時再換）
+            return_spot.restore_lead(page, log, sw.dismiss_dialogs)
             ok = sw.set_auto(page, True)
             log(f"  回到 {wb_state(page)['peta']}；Auto {'已開回' if ok else '⚠ 無法開回（請手動按 V）'}")
             log(f"  截圖：{sw.screenshot(page, 'wb_back')}")

@@ -36,6 +36,7 @@ from playwright.sync_api import Error as PWError
 from playwright.sync_api import sync_playwright
 
 import return_spot
+import train_plan
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(HERE, "shiny_log.txt")
@@ -58,6 +59,12 @@ MODES = {
     "shiny": {"label": "閃光", "balls": BALL_ORDER, "throws": MAX_THROWS, "shots": True},
     "dex": {"label": "圖鑑未有", "balls": DEX_BALL_ORDER, "throws": DEX_MAX_THROWS, "shots": False},
 }
+# 圖鑑捕捉的安全條件與事前準備（閃光不適用：閃光不冒險，直接丟）
+DEX_MIN_HP = 0.6         # 出戰寶可夢 HP 低於這個比例、或隊伍有寶可夢倒下時不抓（讓 Auto 先打、回血）
+DEX_GAP = 90             # 兩次圖鑑捕捉之間至少讓 Auto 打幾秒
+DEX_MIN_LV_GAP = 10      # 出戰寶可夢比目標高不到這麼多級就不抓（反擊太痛）
+DEX_POISON_ONLY_GAP = 20 # 等級差 >= 這個：只讓牠中毒；10～19：中毒後再用普通攻擊打到一半血
+DEX_WEAKEN_TO = 0.5      # 打到剩多少 HP 比例
 SCAN_RADIUS = 14         # 偵測距離（格，曼哈頓距離）
 THROW_START_TIMEOUT = 20 # 按 B 後等多久開始丟球動畫（含走過去的時間）
 CATCH_ANIM_TIMEOUT = 30  # 丟球動畫最長等待
@@ -154,7 +161,17 @@ JS_SCAN = """async ({radius}) => {
         const info = {nama: n.nama, dex: n.dex, lv, x: n.x, y: n.y, jarak};
         if (sh.varianDariPribadi(n.mon.pribadi) > 0) { found.push({n, info}); continue; }
         const butuh = perlu(n.dex), punya = punyaN[n.dex] || 0;
-        if (punya < butuh && (batasMaks === null || lv <= batasMaks)) baru.push({n, info: {...info, punya, butuh}});
+        // 危險的圖鑑目標不抓：牠的屬性能剋出戰寶可夢（例如大嘴蝠的飛行剋霸王花），
+        // 或出戰寶可夢最好的攻擊打牠效果不好（×0.5 以下，打不動、被耗血）
+        const L = g.tim?.[g.aktif], tt = n.mon.tipe || g.data.spesies(n.dex)?.tipe || [];
+        let bahaya = false;
+        if (L) {
+            const ancam = Math.max(...tt.map(t => g.data.efektif(t, L.tipe)));
+            const serang = Math.max(0, ...L.jurus.map(id => g.data.dataJurus(id)).filter(j => j && j.power && j.kat !== 'status')
+                .map(j => g.data.efektif(j.tipe, tt)));
+            bahaya = ancam >= 2 || serang <= 0.5;
+        }
+        if (punya < butuh && !bahaya && (batasMaks === null || lv <= batasMaks)) baru.push({n, info: {...info, punya, butuh}});
     }
     found.sort((a, b) => a.info.jarak - b.info.jarak);
     baru.sort((a, b) => a.info.jarak - b.info.jarak);
@@ -168,6 +185,10 @@ JS_SCAN = """async ({radius}) => {
         batasMaks,
         bola: g.bola, jenisBola: g.jenisBola, sibuk: !!g.tangkap,
         liarCount: (g.spawn.daftar || []).length, shiny, dexBaru,
+        // 出戰寶可夢與隊伍狀態（圖鑑捕捉的安全條件用）
+        tim: (() => { const m = g.tim?.[g.aktif];
+            return {lv: m?.level ?? 0, hp: m?.hp ?? 0, maks: m?.stat?.hp ?? 1,
+                    pingsan: (g.tim || []).filter(x => x && x.hp <= 0).length}; })(),
         wb: (() => { try { return !!g.worldBoss?.berjalan?.(); } catch (e) { return false; } })(),
     };
 }"""
@@ -400,7 +421,101 @@ def try_catch(page, target: dict, dry_run: bool, mode: dict = MODES["shiny"]) ->
     return f"丟了 {mode['throws']} 次仍未抓到"
 
 
-def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny") -> str:
+# 圖鑑目標的事前準備：Auto 關閉＋鎖定時，出戰寶可夢會自己用普通攻擊（威力 18、無屬性）打被鎖定的目標
+JS_PREP_STATE = """() => {
+    const g = globalThis.__pwGame, n = globalThis.__pwTarget, p = g.pendamping;
+    if (!n || !n.mon) return {gone: true};
+    let est = 0;
+    try { est = g.auto.perkiraanDmg(p, n); } catch (e) {}   // 普通攻擊的預估最大傷害（遊戲 Auto 用的同一個函式）
+    return {gone: !(g.spawn.daftar || []).includes(n) || !(n.mon.hp > 0),
+            hp: n.mon.hp, maks: n.mon.stat?.hp || 1, status: n.mon.status || null,
+            imun: (n.mon.tipe || []).some(t => t === 'poison' || t === 'steel'),
+            dalam: !!g.tarung?.liar?.has?.(n) && p?.target === n,
+            lain: !!g.liarBersama?.terkunci?.(n), est};
+}"""
+
+# 對目標放毒粉（招式 77）：用遊戲的出招指令（等同按那一格的技能鍵）。指令會讓出戰寶可夢
+# 先攻擊玩家鎖定的目標（pilihanSerang → serang），走到射程內再放招
+JS_POISON = """() => {
+    const g = globalThis.__pwGame, n = globalThis.__pwTarget, T = g.tarung;
+    if (!n) return 'no-target';
+    if (g.sasaran?.liar !== n) g.sasaran.kunci(g, n);
+    const p = T.kita || g.pendamping;
+    if (!p) return 'no-companion';
+    const s = (T.statusJurus(p) || []).find(x => x.id === 77);
+    if (!s) return 'no-move';
+    if (!s.siap) return 'not-ready';
+    const r = T.perintah(s.slot);
+    return r?.ok ? 'ok' : 'fail:' + (r?.pesan || '');
+}"""
+
+# 讓出戰寶可夢開始攻擊鎖定的目標（不會中毒的目標用；之後是自動的普通攻擊）
+JS_ENGAGE = """() => {
+    const g = globalThis.__pwGame, n = globalThis.__pwTarget;
+    if (!n) return 'no-target';
+    if (g.sasaran?.liar !== n) g.sasaran.kunci(g, n);
+    try { g.tarung.serang(n); return 'ok'; } catch (e) { return 'error:' + e; }
+}"""
+
+JS_ANTRI = "() => !!(globalThis.__pwGame.tarung?.kita || globalThis.__pwGame.pendamping)?.antri"
+
+
+def prepare_dex(page, target: dict, lead_lv: int) -> str | None:
+    """丟球前先讓目標中毒（捕捉率 ×1.5）；等級差 10～19 時再用普通攻擊打到一半血（×2）。
+    回傳放棄的原因（目標跑掉、被別人搶），沒事回傳 None。最後一定把出戰寶可夢叫回再丟球。"""
+    gap = lead_lv - target["lv"]
+    weaken = gap < DEX_POISON_ONLY_GAP
+    release_companion(page)          # 解除叫回，讓出戰寶可夢去打鎖定的目標
+    page.evaluate(JS_LOCK)
+    time.sleep(0.5)
+    st = page.evaluate(JS_PREP_STATE)
+    if st.get("gone"):
+        return "牠已離開或被打倒"
+    if st.get("lain"):
+        return "別的玩家正在打牠，放棄"
+    # 1. 中毒（毒／鋼屬性不會中毒；毒粉命中 75%，最多放 2 次）。指令下了之後出戰寶可夢會走過去放
+    if not st["imun"] and not st["status"]:
+        r = None
+        for _ in range(2):
+            t1 = time.time()
+            r = page.evaluate(JS_POISON)
+            while time.time() - t1 < 6 and r == "not-ready":
+                time.sleep(0.3)
+                r = page.evaluate(JS_POISON)
+            # 等招式放出去（排隊中的招式清掉）或中毒
+            t1 = time.time()
+            while time.time() - t1 < 10:
+                st = page.evaluate(JS_PREP_STATE)
+                if st.get("gone") or st["status"] or not page.evaluate(JS_ANTRI):
+                    break
+                time.sleep(0.2)
+            time.sleep(0.8)
+            st = page.evaluate(JS_PREP_STATE)
+            if st.get("gone") or st["status"]:
+                break
+        log(f"  毒粉：{'中毒了' if st.get('status') in ('psn', 'tox') else '沒中（' + str(r) + '）'}")
+    else:
+        if st["imun"]:
+            log("  牠不會中毒，跳過毒粉")
+        if weaken:
+            page.evaluate(JS_ENGAGE)
+    # 2. 等級差 10～19：普通攻擊打到一半血；下一下可能打倒時就停
+    if weaken and not st.get("gone"):
+        t1 = time.time()
+        while time.time() - t1 < 25:
+            st = page.evaluate(JS_PREP_STATE)
+            if st.get("gone") or st["hp"] <= st["maks"] * DEX_WEAKEN_TO or st["est"] >= st["hp"]:
+                break
+            time.sleep(0.1)
+        if not st.get("gone"):
+            log(f"  打到 HP {st['hp']}/{st['maks']}（{st['hp'] * 100 // max(1, st['maks'])}%）")
+    recall_companion(page)
+    if st.get("gone"):
+        return "牠被打倒了" if (st.get("hp") or 0) <= 0 else "牠已離開或消失"
+    return None
+
+
+def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny", lead_lv: int = 0) -> str:
     mode = MODES[kind]
     page.evaluate(JS_PICK, target["idx"])
     need = f"，已有 {target['punya']}／需要 {target['butuh']} 隻" if "butuh" in target else ""
@@ -411,11 +526,16 @@ def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny") -> str
     try:
         if was_auto:
             log("  已關閉 Auto" if set_auto(page, False) else "  ⚠ 無法關閉 Auto，仍嘗試丟球")
-        # 先叫回再鎖定：Auto 關閉時鎖定會讓出戰寶可夢優先攻擊牠
-        recall_companion(page)
-        page.evaluate(JS_LOCK)
+        why = None
+        if kind == "dex" and lead_lv and not dry_run:
+            # 圖鑑目標：先讓牠中毒、必要時打到一半血（見 prepare_dex），再叫回丟球
+            why = prepare_dex(page, target, lead_lv)
+        else:
+            # 閃光：先叫回再鎖定（Auto 關閉時鎖定會讓出戰寶可夢優先攻擊牠，閃光不冒險）
+            recall_companion(page)
+            page.evaluate(JS_LOCK)
         # 截圖約要 5 秒，改在開始丟球後才截（見 try_catch）
-        result = try_catch(page, target, dry_run, mode)
+        result = why or try_catch(page, target, dry_run, mode)
     except PWError as e:
         result = f"錯誤：{e}"
     finally:
@@ -445,8 +565,74 @@ def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny") -> str
 
 _auto_pending = [False]   # 抓完後 Auto 還沒成功開回
 _dex_cooldown: dict[int, float] = {}  # 圖鑑目標沒抓到 → 這個種類暫停到某個時間
+_dex_last = [0.0]                     # 上次圖鑑捕捉結束的時間（DEX_GAP 用）
+SHOP_RETRY = 1800                     # 買球失敗（錢不夠、走不到商店）後隔多久再試
+_shop_retry = [0.0]
 DEX_COOLDOWN = 600
 _auto_retry_at = [0.0]
+PLAN_INTERVAL = 1800      # 每隔多久重算一次最佳練等地／出戰寶可夢
+PLAN_MARGIN = 1.25        # 最佳方案比目前好這麼多倍才換（避免換來換去）
+_plan_at = [time.time() + 120]
+
+
+AWAKE_EVERY = 30          # 每隔幾秒檢查遊戲有沒有被 Chrome 降速
+AWAKE_MIN_RATIO = 0.3     # 遊戲時間前進速度低於現實的這個比例＝被降速（背景分頁、視窗縮小）
+_awake = {"t": 0.0, "w": None, "slow": 0}
+
+
+def keep_awake(ctx, page) -> None:
+    """Chrome 在遊戲分頁不是前景（開了別的分頁）或視窗縮小時，會把畫面更新降到每秒 1～2 幀，遊戲幾乎停止。
+    連續兩次量到遊戲時間走得太慢，就把視窗還原、把遊戲分頁切回前景。丟球動畫時遊戲時間也會暫停，所以要連續兩次才動作。"""
+    now = time.time()
+    if now - _awake["t"] < AWAKE_EVERY:
+        return
+    w = page.evaluate("() => globalThis.__pwGame?.waktuGame ?? null")
+    t_prev, w_prev = _awake["t"], _awake["w"]
+    _awake.update(t=now, w=w)
+    if w is None or w_prev is None or not t_prev:
+        return
+    ratio = (w - w_prev) / 1000 / max(1e-6, now - t_prev)
+    if ratio >= AWAKE_MIN_RATIO:
+        _awake["slow"] = 0
+        return
+    _awake["slow"] += 1
+    if _awake["slow"] < 2:
+        return
+    _awake["slow"] = 0
+    try:
+        cdp = ctx.new_cdp_session(page)
+        win = cdp.send("Browser.getWindowForTarget")
+        state = win.get("bounds", {}).get("windowState")
+        if state == "minimized":
+            cdp.send("Browser.setWindowBounds", {"windowId": win["windowId"], "bounds": {"windowState": "normal"}})
+        page.bring_to_front()
+        log(f"⚠ 遊戲被 Chrome 降速（速度 {ratio:.0%}，視窗 {state}）：已還原視窗並把遊戲分頁切回前景")
+    except PWError as e:
+        log(f"⚠ 遊戲被降速，但切回前景失敗：{str(e).splitlines()[0]}")
+    _awake.update(t=time.time(), w=page.evaluate("() => globalThis.__pwGame?.waktuGame ?? null"))
+
+
+def maybe_replan(page) -> None:
+    """定期重算：有明顯更好的「出戰寶可夢＋練等地」就換過去（等級變了、學了新招都可能改變結果）。"""
+    if time.time() < _plan_at[0]:
+        return
+    _plan_at[0] = time.time() + PLAN_INTERVAL
+    rows = train_plan.rank(page)
+    if not rows:
+        return
+    spot = return_spot.load_spot() or {}
+    lead = (spot.get("lead") or {}).get("pribadi")
+    party = page.evaluate(return_spot.JS_PARTY)
+    cur_ti = next((m["i"] for m in party["tim"] if m["pribadi"] == lead), party["aktif"])
+    cur = next((r for r in rows if r["peta"] == spot.get("peta") and r["ti"] == cur_ti), None)
+    best = rows[0]
+    if cur and (best["peta"], best["ti"]) == (cur["peta"], cur["ti"]):
+        return
+    if cur and best["skor"] < cur["skor"] * PLAN_MARGIN:
+        return
+    log(f"重算練等地：目前 {cur['nama'] + '＠' + cur['judul'] + ' 評分 ' + str(cur['skor']) if cur else '（不在排名內）'}，"
+        f"最佳 {best['nama']}＠{best['judul']} 評分 {best['skor']}，換過去")
+    train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, best)
 
 
 def retry_auto(page) -> None:
@@ -490,6 +676,7 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     continue
 
                 retry_auto(page)
+                keep_awake(ctx, page)  # 遊戲分頁不在前景／視窗縮小時，Chrome 會把遊戲降速到幾乎停止
                 # 被送回寶可夢中心（全倒、世界王傳回中心）→ 回復後走回練功地點開 Auto
                 # 隊伍有寶可夢倒下 → 走去最近的寶可夢中心回復，再走回練功地點
                 act = spot_watch.observe(page, scan["wb"]) if back and not dry_run else None
@@ -497,6 +684,16 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     trip = return_spot.go_back if act == "back" else return_spot.go_heal
                     if not trip(page, log, set_auto, dismiss_dialogs, screenshot):
                         spot_watch.failed()
+                    continue
+                # 定期重算最佳練等地（只在 Auto 開著、不在世界王、隊伍沒倒下時）
+                if back and not dry_run and scan["auto"] and not scan["wb"]:
+                    maybe_replan(page)
+                # 精靈球不夠（只剩保留給閃光的數量）：去友好商店每次買 10 顆（送 1 顆），買完走回練功地
+                if dex and back and not dry_run and scan["auto"] and not scan["wb"] \
+                        and (scan.get("bola") or {}).get("poke", 0) <= DEX_BALL_RESERVE \
+                        and not (scan.get("tim") or {}).get("pingsan") and time.time() >= _shop_retry[0]:
+                    if not return_spot.go_shop(page, log, set_auto, dismiss_dialogs, screenshot):
+                        _shop_retry[0] = time.time() + SHOP_RETRY
                     continue
                 if not scan["lewatShiny"] and not warned_lewat:
                     log("⚠ Auto 設定「略過閃光」是關閉的：Auto 可能會把閃光打倒，建議在 Auto 設定的「其他」頁打開")
@@ -531,12 +728,19 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     dex_targets = []
                 else:
                     warned_balls = False
+                # 安全條件：出戰寶可夢 HP 夠、隊伍沒有倒下、離上次圖鑑捕捉夠久；目標比出戰寶可夢低至少 10 級
+                lead = scan.get("tim") or {}
+                safe = lead.get("hp", 0) >= lead.get("maks", 1) * DEX_MIN_HP and not lead.get("pingsan") \
+                    and time.time() - _dex_last[0] >= DEX_GAP
+                dex_targets = [t for t in dex_targets if lead.get("lv", 0) - t["lv"] >= DEX_MIN_LV_GAP]
                 # 世界王活動中不抓（wb_watch 會關 Auto 傳送過去，兩邊會互搶 Auto）
-                if dex and not handled and scan["auto"] and not scan["wb"] and dex_targets:
+                if dex and not handled and scan["auto"] and not scan["wb"] and dex_targets and safe:
                     t = dex_targets[0]
-                    if handle_target(page, t, dry_run, "dex") != "捕捉成功":
+                    _dex_last[0] = time.time()
+                    if handle_target(page, t, dry_run, "dex", lead.get("lv", 0)) != "捕捉成功":
                         # 抓不到的種類（例如在水上走不過去）冷卻一陣子，免得 Auto 一直被關掉
                         _dex_cooldown[t["dex"]] = time.time() + DEX_COOLDOWN
+                    _dex_last[0] = time.time()  # 從這次結束起算間隔
                 time.sleep(1.0)
             except PWError as e:
                 msg = str(e).splitlines()[0]

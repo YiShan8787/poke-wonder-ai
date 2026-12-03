@@ -1,0 +1,173 @@
+"""最佳練等地＋出戰寶可夢：分析關東各地圖的野生寶可夢，替隊伍每一隻算「練等效率」，選出最好的「出戰寶可夢＋地圖」，
+（--go）換出戰、走過去、開 Auto。
+
+用法：
+    python train_plan.py              # 只列出排名（不動任何東西）
+    python train_plan.py --go         # 換出戰寶可夢、走到最佳練等地、開 Auto
+    python train_plan.py --lead 霸王花  # 指定出戰寶可夢（中文名或英文名），只幫牠選地圖
+    python train_plan.py --top 10     # 列出前 10 名
+
+評分（每隻出戰寶可夢 × 每張地圖，依野生出現機率加權）：
+- 傷害：用遊戲的傷害公式估算出戰寶可夢最好的攻擊招式（威力×係數×本系×命中×屬性相剋，攻擊／特攻對上野生的防禦／特防）
+- 經驗：野生的基礎經驗值 × 等級；效率＝每隻經驗值 ÷ 打倒需要的招式數
+- 安全：野生寶可夢的屬性能剋出戰寶可夢、或等級比牠高，扣分；野生平均等級比出戰寶可夢高 3 級以上的地圖不選
+- 排除：豐緣地區（等級 150 以上）、狩獵地帶、沒有陸上野生寶可夢的（海峽等水上地圖）、走不到的地圖
+地圖裡的站位：到了之後走到附近野生寶可夢的中心（Auto 只打錨點附近的）。
+選好的地點與出戰寶可夢寫進 train_spot.json，之後回復／回練功地都回到這裡、換回這隻。
+"""
+import argparse
+import json
+import sys
+import time
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+import return_spot as rs
+
+JS_RANK = """([onlyLead]) => {
+    const g = globalThis.__pwGame, P = g.dunia.peta, D = g.data;
+    const est = (base, lv, hp) => hp ? Math.floor(2 * base * lv / 100) + lv + 10 : Math.floor(2 * base * lv / 100) + 5;
+    const wild = [];
+    for (const [m, v] of Object.entries(P)) {
+        if (m.startsWith('r3_') || /safari/.test(m)) continue;
+        // habitat：darat／未標＝陸上、air＝水上、dua＝都有。整張地圖都在水上（例如海峽）就不選：Auto 不能在水上用
+        const liar = (v.pokemonLiar || []).filter(s => s.habitat !== 'air');
+        if (liar.some(s => !s.habitat || s.habitat === 'darat')) wild.push([m, liar]);
+    }
+    const out = [];
+    g.tim.forEach((mon, ti) => {
+        if (!mon || (onlyLead && ![mon.nama, D.spesies(mon.dex)?.nama].includes(onlyLead) && g.judulPokemon?.(mon) !== onlyLead)) return;
+        const moves = mon.jurus.map(id => D.dataJurus(id)).filter(j => j && j.power && j.kat !== 'status');
+        if (!moves.length) return;
+        for (const [m, liar] of wild) {
+            let W = 0, rate = 0, lvSum = 0, threat = 0, over = 0, effSum = 0;
+            const best = {};
+            for (const s of liar) {
+                const sp = D.spesies(s.dex); if (!sp) continue;
+                const p = s.peluang || 1, lv = (s.level[0] + s.level[1]) / 2;
+                // 出戰寶可夢對這隻的最佳傷害（簡化版遊戲公式）
+                let dmg = 0, eff = 1, mv = null;
+                for (const j of moves) {
+                    const ef = D.efektif(j.tipe, sp.tipe);
+                    const A = j.kat === 'fisik' ? mon.stat.atk : mon.stat.spatk;
+                    const Df = j.kat === 'fisik' ? est(sp.stat.def, lv) : est(sp.stat.spdef, lv);
+                    const d = ((2 * mon.level / 5 + 2) * j.power * A / Math.max(1, Df) / 50 + 2)
+                        * (j.pengali ?? 1) * (mon.tipe.includes(j.tipe) ? 1.5 : 1) * ef * Math.min(1, (j.akurasi || 100) / 100);
+                    if (d > dmg) { dmg = d; eff = ef; mv = j.nama; }
+                }
+                const hp = est(sp.stat.hp, lv, true);
+                const hits = Math.max(1, Math.ceil(hp / Math.max(1, dmg)));
+                const exp = (sp.exp || 50) * lv / 7;
+                // 野生寶可夢本系屬性對出戰寶可夢的相剋
+                const th = Math.max(...sp.tipe.map(t => D.efektif(t, mon.tipe)));
+                W += p; rate += p * exp / hits; lvSum += p * lv; effSum += p * eff;
+                if (th >= 2) threat += p;
+                if (lv > mon.level) over += p;
+                best[mv] = (best[mv] || 0) + p;
+            }
+            if (!W) continue;
+            const avgLv = lvSum / W;
+            if (avgLv > mon.level + 3) continue;
+            const safe = 1 - 0.6 * threat / W - 0.4 * over / W;
+            out.push({ti, nama: mon.nama, lv: mon.level, peta: m, judul: g.judulPeta(m), avgLv: +avgLv.toFixed(1),
+                      eff: +(effSum / W).toFixed(2), threat: Math.round(100 * threat / W),
+                      skor: +(rate / W * Math.max(0.1, safe)).toFixed(1), jurus: Object.keys(best)});
+        }
+    });
+    return out.sort((a, b) => b.skor - a.skor);
+}"""
+
+# 到了地圖之後：附近野生寶可夢（陸上）的中心點
+JS_WILD_CENTER = """() => {
+    const g = globalThis.__pwGame;
+    const l = (g.spawn?.daftar || []).filter(n => n && n.status !== 'selesai' && !n.milik && !(g.peta.air?.(n.x, n.y)));
+    if (!l.length) return null;
+    const x = Math.round(l.reduce((s, n) => s + n.x, 0) / l.length), y = Math.round(l.reduce((s, n) => s + n.y, 0) / l.length);
+    return {x, y, n: l.length};
+}"""
+
+JS_ROUTE_OK = """([from, to]) => { const f = """ + rs.JS_ROUTE + """; return !!(from === to || f([from, to, []])); }"""
+
+
+def rank(page, only_lead: str | None = None) -> list:
+    rows = page.evaluate(JS_RANK, [only_lead])
+    here = rs._state(page)["peta"]
+    return [r for r in rows if page.evaluate(JS_ROUTE_OK, [here, r["peta"]])]
+
+
+def switch_lead(page, log, ti: int, dismiss) -> bool:
+    """把出戰換成隊伍第 ti 隻，並記成練等用的出戰寶可夢。"""
+    party = page.evaluate(rs.JS_PARTY)
+    m = party["tim"][ti]
+    spot = rs.load_spot() or {}
+    spot["lead"] = {"pribadi": m["pribadi"], "nama": m["nama"]}
+    rs.save_spot(spot)
+    return rs.restore_lead(page, log, dismiss) is True
+
+
+def go(page, log, set_auto, dismiss, screenshot, plan: dict) -> bool:
+    log(f"練等規劃：{plan['nama']} Lv{plan['lv']} → {plan['judul']}（{plan['peta']}），野生平均 Lv{plan['avgLv']}，"
+        f"屬性相剋 ×{plan['eff']}，會剋牠的 {plan['threat']}%，評分 {plan['skor']}")
+    set_auto(page, False)
+    dismiss(page)
+    s = rs._state(page)
+    if s["pingsan"]:
+        log("  隊伍有寶可夢倒下，先去寶可夢中心回復")
+        if s["ruang"] != "pokecenter" and not rs.travel(page, log, dismiss, "@pc"):
+            log("  走不到寶可夢中心")
+        page.evaluate(rs.JS_HEAL)
+        time.sleep(1)
+        dismiss(page)
+    # 出發前就換好出戰寶可夢：路上遇到的野生寶可夢也由牠打，走得快又安全
+    switch_lead(page, log, plan["ti"], dismiss)
+    if not rs.travel(page, log, dismiss, plan["peta"]):
+        log("  走不到這張地圖")
+        return False
+    time.sleep(3)  # 等野生寶可夢出現
+    c = page.evaluate(JS_WILD_CENTER)
+    if c:
+        r = rs._walk_map(page, [(c["x"], c["y"])], None, dismiss)
+        if r != "arrived":
+            r = rs._walk_map(page, rs._near(c["x"], c["y"]), None, dismiss)
+        log(f"  走到附近野生寶可夢的中心 ({c['x']},{c['y']})（{c['n']} 隻）：{r}")
+    s = rs._state(page)
+    spot = rs.load_spot() or {}
+    rs.save_spot({**spot, "peta": s["peta"], "x": s["x"], "y": s["y"], "judul": s["judul"],
+                  "t": time.strftime("%Y-%m-%d %H:%M:%S")})
+    switch_lead(page, log, plan["ti"], dismiss)
+    ok = set_auto(page, True)
+    log(f"  在 {s['judul']} ({s['x']},{s['y']}) 開 Auto：{'成功' if ok else '失敗'}")
+    if screenshot:
+        log(f"  截圖：{screenshot(page, 'train_plan')}")
+    return ok
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="最佳練等地＋出戰寶可夢")
+    ap.add_argument("--go", action="store_true", help="換出戰、走過去、開 Auto")
+    ap.add_argument("--lead", help="指定出戰寶可夢（英文名，例如 Vileplume）")
+    ap.add_argument("--top", type=int, default=8)
+    args = ap.parse_args()
+    from playwright.sync_api import sync_playwright
+    import shiny_watch as sw
+    p = sync_playwright().start()
+    try:
+        b = p.chromium.connect_over_cdp(sw.CDP_URL)
+        ctx = b.contexts[0]
+        page = next(pg for pg in ctx.pages if "pokewonder" in pg.url)
+        if not sw.grab_game(ctx, page):
+            print("拿不到遊戲物件")
+            return
+        rows = rank(page, args.lead)
+        print(json.dumps(rows[:args.top], ensure_ascii=False, indent=1))
+        if args.go and rows:
+            for plan in rows[:3]:  # 走不到就換下一個
+                if go(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, plan):
+                    break
+    finally:
+        p.stop()  # 只斷線，不關瀏覽器
+
+
+if __name__ == "__main__":
+    main()
