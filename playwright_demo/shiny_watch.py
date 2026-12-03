@@ -586,7 +586,10 @@ def keep_awake(ctx, page) -> None:
     now = time.time()
     if now - _awake["t"] < AWAKE_EVERY:
         return
-    w = page.evaluate("() => globalThis.__pwGame?.waktuGame ?? null")
+    # 不在遊戲世界裡（標題畫面、登出、斷線）時遊戲時間本來就不走，不算被降速
+    w = page.evaluate("""() => { const g = globalThis.__pwGame;
+        return !g || g.layarJudul?.terbuka || !g.jaringan || g.jaringan.status === 'mati' || !g.tim?.length
+            ? null : g.waktuGame ?? null; }""")
     t_prev, w_prev = _awake["t"], _awake["w"]
     _awake.update(t=now, w=w)
     if w is None or w_prev is None or not t_prev:

@@ -139,6 +139,7 @@ python train_plan.py --lead Vileplume   # 指定出戰寶可夢，只幫牠選�
 | `D:\work_git\poke-wonder-ai\playwright_demo\login.py` | 登入模組（`auto_login`、`_canvas_click`、`wait_for_canvas`） |
 | `D:\work_git\poke-wonder-ai\playwright_demo\shiny_watch.py` | 閃光監測（背景執行；`--status`／`--stop`／`--start`，紀錄在 `shiny_log.txt`）；查詢時一併看紀錄。Auto 開著時也會抓「還沒有、也還沒登記」的種類（用普通球、最多 5 顆，抓不到的種類冷卻 10 分鐘；`--start --no-dex` 關閉）。圖鑑捕捉的安全規則：出戰寶可夢 HP 低於 60% 或隊伍有倒下時不抓、兩次之間至少讓 Auto 打 90 秒、目標比出戰寶可夢低不到 10 級不抓、目標屬性剋出戰寶可夢或出戰寶可夢打牠效果不好（×0.5 以下）不抓；等級差 10～19 → 毒粉＋普通攻擊打到一半血再丟，20 以上 → 只放毒粉再丟（毒／鋼屬性跳過毒粉）。閃光不做這些，直接丟。有寶可夢倒下時會去最近的寶可夢中心回復；被送回寶可夢中心時（全倒、世界王傳回中心）會回復並走回練功地點開 Auto（`--start --no-return` 關閉這兩項）。回來開 Auto 前會把出戰寶可夢換回練等時的那隻 |
 | `D:\work_git\poke-wonder-ai\playwright_demo\return_spot.py` | 回練功地／回復：記住 Auto 開著時的位置與出戰寶可夢（`train_spot.json` 的 `lead`；隊伍沒有倒下時才更新），由 shiny_watch 自動呼叫；`python return_spot.py` 看記住的地點，`--heal` 立刻去中心回復再走回來，`--go` 從中心走回練功地，`--shop` 立刻去友好商店買精靈球（每次 10 顆） |
+| `D:\work_git\poke-wonder-ai\playwright_demo\story_step.py` | 劇情推進（見 poke-story skill）；對手跟主力差不到 10 級時改呼叫 train_plan 練等 |
 | `D:\work_git\poke-wonder-ai\playwright_demo\train_plan.py` | 最佳練等地＋出戰寶可夢（見 2.6）；閃光監測每 30 分鐘自動重算 |
 | `D:\work_git\poke-wonder-ai\playwright_demo\wb_watch.py` | 世界王自動參加（背景執行，紀錄在 `wb_log.txt`）；按出戰寶可夢評分最高的攻擊招式（不看招式順序），結束後換回練等用的出戰寶可夢 |
 | `D:\work_git\poke-wonder-ai\playwright_demo\dex_register.py` | 圖鑑登記（見 poke-dex-register skill） |

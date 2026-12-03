@@ -32,6 +32,7 @@ FAINT_GRACE = 5          # 看到有寶可夢倒下後等幾秒（且不在戰�
 BATTLE_WAIT = 60         # 出發前等目前的戰鬥結束最多幾秒
 IDLE_GRACE = 15          # Auto 開在沒有野生寶可夢的地圖（城市）多久後走回練功地
 RETREAT_HP = 0.25        # 練等用的出戰寶可夢 HP 低於這個比例就撤回寶可夢中心
+BATTLE_HOOK = None       # 走路時遇到訓練家對戰的處理函式（story_step 設定；回傳 True＝處理了）
 # Auto 只准用這些藥（便宜的傷藥＋狀態藥）；厲害傷藥、全滿藥、萬靈藥留給重要戰鬥
 POT_ALLOWED = ["potion", "super_potion", "paralyze_heal", "antidote", "awakening", "burn_heal", "ice_heal"]
 
@@ -249,6 +250,8 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
             dismiss(page)
             time.sleep(0.5)
             continue
+        if s["tarung"] and BATTLE_HOOK and BATTLE_HOOK(page):
+            continue  # 訓練家對戰（story_step 掛上的對戰處理）
         if s["tarung"] or s["gerak"]:
             time.sleep(0.5)
             continue
@@ -410,8 +413,10 @@ JS_STOK = """(ids) => { const g = globalThis.__pwGame;
 
 
 JS_POT_LIMIT = """async (allowed) => {
-    const g = globalThis.__pwGame, a = g.autoPot;
+    const g = globalThis.__pwGame, a = g?.autoPot;
     if (!a) return 'no-autopot';
+    // 只在登入、在遊戲世界裡時才改：標題畫面／斷線時是空白狀態，存檔可能蓋掉真正的存檔
+    if (g.layarJudul?.terbuka || !g.jaringan || g.jaringan.status === 'mati' || !g.tim?.length) return 'not-in-world';
     const same = Array.isArray(a.boleh) && a.boleh.length === allowed.length && allowed.every(i => a.boleh.includes(i));
     if (same) return 'same';
     a.boleh = [...allowed];          // 等同在 Auto 設定畫面勾選允許的道具，關閉畫面時遊戲會存檔
