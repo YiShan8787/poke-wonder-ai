@@ -32,6 +32,7 @@ if hasattr(sys.stdout, "reconfigure"):
 import return_spot as rs
 
 LV_GAP = 10              # 主力寶可夢要比對手最高等級高這麼多級才去打
+HP_MIN_FIGHT = 0.5       # 派去打訓練家的寶可夢 HP 至少要這個比例；不夠就先回寶可夢中心
 BLOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "story_block.json")
 
 
@@ -59,11 +60,21 @@ JS_OBJ = """async () => {
     if (!tj) return null;
     let gym = null;
     try {
-        const a = T.gymTujuan(tj, g.cerita?.keadaanLencana);
+        let a = T.gymTujuan(tj, g.cerita?.keadaanLencana);
+        if (!a && Number.isInteger(tj.x)) {
+            // 任務文字已經翻成中文，gymTujuan 的對照表對不上：改看任務目標那一格的門通到哪張地圖（gym_xxx）
+            const G = await import('/src/data/gym.js'), P = g.dunia?.peta?.[tj.peta || g.peta.nama];
+            const prop = (o, k) => (o.properties || []).find(q => q.name === k)?.value;
+            const pintu = (P?.objek || []).find(o => o.type === 'pintu' && Math.floor(o.x / 16) === tj.x && Math.floor(o.y / 16) === tj.y);
+            const ke = pintu && prop(pintu, 'ke_map');
+            const semua = Array.isArray(G.GYM) ? G.GYM : Object.values(G.GYM || {});
+            a = ke ? semua.find(x => x?.peta === ke || (x?.anggota || []).some(m => m.peta === ke)) || null : null;
+        }
         if (a) {
             const tims = a.anggota ? a.anggota.flatMap(m => m.tim || []) : (a.tim || []);
             gym = {id: a.id, nama: a.nama, ace: a.ace, lvMaks: Math.max(0, ...tims.map(x => x[1] || 0)),
-                   lawan: tims.map(x => ({dex: x[0], lv: x[1]}))};
+                   lawan: tims.map(x => ({dex: x[0], lv: x[1]})),
+                   peta: a.peta || (a.anggota || []).map(m => m.peta).filter(Boolean)};
         }
     } catch (e) {}
     let titik = null;
@@ -148,7 +159,7 @@ JS_MATCH = """(foes) => {
             const def = Math.max(0.25, ...f.tipe.map(t => D.efektif(t, m.tipe)));
             s += atk / def;
         }
-        return {i, nama: m.nama, lv: m.level, hp: m.hp, skor: Math.round(ft.length ? s / ft.length : 0), gap: m.level - maxLv};
+        return {i, nama: m.nama, lv: m.level, hp: m.hp, maks: m.stat?.hp || 1, skor: Math.round(ft.length ? s / ft.length : 0), gap: m.level - maxLv};
     }).sort((a, b) => b.skor - a.skor);
 }"""
 
@@ -163,9 +174,13 @@ def plan_fight(page, foes: list) -> dict:
     if not rows:
         return {"pick": None, "train": None, "rows": []}
     best = rows[0]["skor"] or 1
-    ok = [r for r in rows if r["gap"] >= LV_GAP and r["hp"] > 0 and r["skor"] >= best * 0.5]
+    layak = [r for r in rows if r["gap"] >= LV_GAP and r["skor"] >= best * 0.5]   # 等級、屬性都夠格
+    ok = [r for r in layak if r["hp"] > r.get("maks", 1) * HP_MIN_FIGHT]
     if ok:
         return {"pick": ok[0], "train": None, "rows": rows}
+    if layak:
+        # 有夠格的，只是倒下或血量不夠 → 先回寶可夢中心，不是去練等
+        return {"pick": None, "train": None, "heal": True, "rows": rows}
     return {"pick": None, "train": max(rows, key=lambda r: r["skor"] * r["lv"]), "rows": rows}
 
 
@@ -205,10 +220,15 @@ def fight(page, log) -> str:
     page.evaluate("() => { globalThis.__pwFoe = globalThis.__pwGame.tanding?.npc || null; }")
     t0 = time.time()
     last = 0.0
-    while time.time() - t0 < BATTLE_TIMEOUT:
+    warned = False
+    # 時間到但對戰還在進行就繼續打（畫面被降速時一場會打很久；以前時間到就當成輸了、丟下對戰不管），最多 3 倍時間
+    while time.time() - t0 < BATTLE_TIMEOUT * 3:
         st = page.evaluate(JS_BATTLE)
         if not st:
             break
+        if not warned and time.time() - t0 >= BATTLE_TIMEOUT:
+            warned = True
+            log(f"  對戰超過 {BATTLE_TIMEOUT // 60} 分鐘還沒結束（畫面可能被降速），繼續打")
         if st["dialog"]:
             page.evaluate(JS_TALK)
             time.sleep(0.5)
@@ -240,26 +260,118 @@ def fight(page, log) -> str:
     return "menang" if won else "kalah"
 
 
+# 第 11 章：打贏娜姿後拿到凱西，任務「按凱西按鈕瞬間移動到菜園」＝按畫面右上角的凱西圖示
+# （遊戲的 alur.b11.teleport()；langsung 跳過「要跟凱西一起瞬間移動到真新鎮的菜園嗎？」的確認）。
+# 戰鬥中、有畫面開著時不能瞬間移動（按鈕變灰，bisaTeleport() 為 false）
+JS_ABRA = """(go) => {
+    const b = globalThis.__pwGame.alur?.b11;
+    if (!b?.abraBaru) return null;
+    let bisa = false;
+    try { bisa = !!b.bisaTeleport(); } catch (e) {}
+    if (!go || !bisa) return {bisa, ok: false};
+    let ok = false;
+    try { ok = !!b.teleport({langsung: true}); } catch (e) {}
+    return {bisa, ok};
+}"""
+
+
+def abra_teleport(page, log, set_auto, dismiss, timeout: float = 60) -> bool:
+    """用凱西瞬間移動到真新鎮的菜園。成功（任務換下一個）回傳 True。"""
+    import shiny_watch as sw
+    log("  用凱西瞬間移動到真新鎮的菜園")
+    set_auto(page, False)
+    t0 = time.time()
+    tried = False
+    while time.time() - t0 < timeout:
+        st = page.evaluate(JS_ABRA, False)
+        if st is None:
+            talk_through(page)  # 瞬間移動後的劇情對話
+            log(f"  到了 {rs._state(page)['judul']}")
+            return True
+        if page.evaluate("() => !!globalThis.__pwGame.tarung?.aktif && !globalThis.__pwGame.tanding"):
+            sw.recall_companion(page)  # 野生戰鬥中不能瞬間移動：叫回出戰寶可夢，讓戰鬥結束
+        dismiss(page)
+        if st["bisa"] and not tried:
+            tried = page.evaluate(JS_ABRA, True).get("ok", False)
+        talk_through(page)
+        time.sleep(1.0)
+    log("  凱西沒辦法瞬間移動（按鈕一直是灰的）")
+    return False
+
+
+def clear_wild_battle(page, log, timeout: float = 45) -> bool:
+    """遊戲規定跟野生寶可夢戰鬥中不能挑戰訓練家（bisaBertanding 要 tarung 不在進行）。
+    野生寶可夢纏上來時，讓出戰寶可夢用最強的招式把牠打倒，等戰鬥結束。結束了回傳 True。"""
+    import shiny_watch as sw
+    if not page.evaluate("() => !!globalThis.__pwGame.tarung?.aktif && !globalThis.__pwGame.tanding"):
+        return True
+    log("  先把纏上來的野生寶可夢打倒（野生戰鬥中不能挑戰訓練家）")
+    sw.release_companion(page)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = page.evaluate("""() => { const g = globalThis.__pwGame;
+            return {tarung: !!g.tarung?.aktif, tanding: !!g.tanding, dialog: !!g.dialog?.terbuka}; }""")
+        if not st["tarung"] or st["tanding"]:
+            return not st["tarung"] or st["tanding"]
+        if st["dialog"]:
+            page.evaluate(JS_TALK)
+        sl = page.evaluate(JS_SLOTS) or {}
+        if (sl.get("best") or {}).get("slot"):
+            page.keyboard.press(f"Digit{sl['best']['slot']}")
+        time.sleep(SKILL_INTERVAL)
+    return not page.evaluate("() => !!globalThis.__pwGame.tarung?.aktif")
+
+
 def approach_npc(page, log, npc_id: str | None, dismiss, pos0: tuple | None = None) -> bool:
     """走到 NPC 旁邊、面向牠、跟牠說話。沒有 idCerita 的 NPC 用座標 pos0 找。"""
     pos = page.evaluate(JS_NPC_POS, npc_id) if npc_id else (list(pos0) if pos0 else None)
     if not pos:
         return False
     nx, ny = pos
-    sides = [(nx, ny + 1), (nx - 1, ny), (nx + 1, ny), (nx, ny - 1), (nx, ny + 2)]  # 櫃台後的 NPC 隔一格也能說話
-    r = rs._walk_map(page, sides, None, dismiss)
+    sides = [(nx, ny + 1), (nx - 1, ny), (nx + 1, ny), (nx, ny - 1)]
+    # 訓練家：要站在他原本面向的那一側才會開打（另一側空地不夠時只會說「這裡太窄」）→ 那一格排第一
+    arah = page.evaluate("(id) => (globalThis.__pwGame.npc || []).find(x => x.idCerita === id)?.arahAsal || null", npc_id) \
+        if npc_id else None
+    VEC = {"atas": (0, -1), "bawah": (0, 1), "kiri": (-1, 0), "kanan": (1, 0)}
+    if arah in VEC:
+        front = (nx + VEC[arah][0], ny + VEC[arah][1])
+        sides = [front] + [t for t in sides if t != front]
+    r = "blocked"
+    for _ in range(3):  # NPC 會走動：走到緊鄰的格子，到了再確認還在旁邊
+        # 先試正面那一格（走得到就站那裡），不行再讓尋路選最近的一格
+        r = rs._walk_map(page, sides[:1], None, dismiss) if arah in VEC else "blocked"
+        if r != "arrived":
+            r = rs._walk_map(page, sides, None, dismiss)
+        if r != "arrived":
+            break
+        s = rs._state(page)
+        cur = (page.evaluate(JS_NPC_POS, npc_id) if npc_id else None) or [nx, ny]
+        if abs(cur[0] - s["x"]) + abs(cur[1] - s["y"]) == 1:
+            break
+        nx, ny = cur
+        sides = [(nx, ny + 1), (nx - 1, ny), (nx + 1, ny), (nx, ny - 1)]
+        r = "moved"
+    if r != "arrived":
+        # 櫃台後面的 NPC：隔著櫃台（下面兩格）也能說話
+        r2 = rs._walk_map(page, [(nx, ny + 2)], None, dismiss)
+        if r2 == "arrived" and page.evaluate("([x, y]) => !!globalThis.__pwGame.peta.objekDi?.('konter', x, y)", [nx, ny + 1]):
+            r = "arrived"
     if r != "arrived":
         # 記下原因：NPC 位置、四周每一格是牆／水／有人，以及從目前位置找不找得到路
         diag = page.evaluate("""([sides, nx, ny]) => { const g = globalThis.__pwGame, P = g.peta, p = g.pemain;
             return {pos: [p.x, p.y], npc: [nx, ny], sisi: sides.map(([x, y]) => [x, y,
                 P.dinding?.(x, y) ? '牆' : P.air?.(x, y) ? '水' : g.npc.some(n => n.x === x && n.y === y) ? '人' : '空',
-                !!g.jalurKe(p, x, y)])}; }""", [sides, nx, ny])
+                !!g.jalurKe(p, x, y, 5000)])}; }""", [sides, nx, ny])
         log(f"  走不到 {npc_id or (nx, ny)} 旁邊（{r}）：{diag}")
         return False
     s = rs._state(page)
     pos = (page.evaluate(JS_NPC_POS, npc_id) if npc_id else None) or pos
     dx, dy = pos[0] - s["x"], pos[1] - s["y"]
     d = (int(dx / abs(dx)) if dx else 0, 0) if abs(dx) >= abs(dy) else (0, int(dy / abs(dy)) if dy else 0)
+    # 訓練家：野生戰鬥中說話只會聊天、不會開打，先把野生寶可夢解決
+    if page.evaluate("(id) => !!(globalThis.__pwGame.npc || []).find(x => x.idCerita === id)?.petarung", npc_id) \
+            if npc_id else True:
+        clear_wild_battle(page, log)
     if d in KEY_TO:
         page.keyboard.down(KEY_TO[d])
         time.sleep(0.08)
@@ -277,9 +389,14 @@ def challenge_blocker(page, log) -> str:
     import shiny_watch as sw
     obj = page.evaluate(JS_OBJ) or {}
     s = _rs._state(page)
-    cands = sorted(obj.get("pelatih") or [], key=lambda t: abs(t["x"] - s["x"]) + abs(t["y"] - s["y"]))
+    # 說了話卻沒開打的（例：道館館主「先打贏我的徒弟」）這一輪先跳過，改挑下一個
+    cands = sorted((t for t in (obj.get("pelatih") or []) if (t.get("id"), t["x"], t["y"]) not in NO_FIGHT),
+                   key=lambda t: abs(t["x"] - s["x"]) + abs(t["y"] - s["y"]))
     for t in cands:
         plan = plan_fight(page, t["lawan"])
+        if plan.get("heal"):
+            log(f"  {t['nama']}（最高 Lv{t['lvMaks']}）：夠格的寶可夢血量不夠，先回寶可夢中心")
+            return "heal"
         if not plan["pick"]:
             log(f"  {t['nama']}（最高 Lv{t['lvMaks']}）還打不贏")
             LAST_WEAK.update(plan=plan, lv=t["lvMaks"], nama=t["nama"])
@@ -288,12 +405,32 @@ def challenge_blocker(page, log) -> str:
         log(f"  挑戰 {t['nama']}（最高 Lv{t['lvMaks']}），派 {plan['pick']['nama']} Lv{plan['pick']['lv']}")
         if approach_npc(page, log, t.get("id"), sw.dismiss_dialogs, (t["x"], t["y"])):
             time.sleep(1.0)
-            talk_through(page)  # 開打前的對話；對戰由下一輪的 on_battle 處理
-            return "fight"
+            if page.evaluate(JS_BATTLE):
+                return "fight"  # 開打了；對戰由下一輪的 on_battle 處理
+            talk_through(page)
+            time.sleep(0.5)
+            if page.evaluate(JS_BATTLE):
+                return "fight"
+            log(f"  跟 {t['nama']} 說話了，但沒有開打，先挑別人")
+            NO_FIGHT.add((t.get("id"), t["x"], t["y"]))
+            return "talk"
     return "none"
 
 
 LAST_WEAK: dict = {}
+NO_FIGHT: set = set()   # 這一輪說了話沒開打的訓練家（打贏任何一場就清空，重新判斷）
+
+
+def heal_now(page, log, dismiss) -> bool:
+    """走到最近的寶可夢中心回復（劇情途中血量不夠時），之後劇情迴圈會自己走回任務地圖。"""
+    log("  去寶可夢中心回復，再回來繼續")
+    if not rs.travel(page, log, dismiss, "@pc"):
+        log("  走不到寶可夢中心")
+        return False
+    page.evaluate(rs.JS_HEAL)
+    time.sleep(1)
+    dismiss(page)
+    return True
 
 
 def _train_weak(page, log, set_auto, dismiss, screenshot) -> str:
@@ -358,6 +495,8 @@ def run(page, log, set_auto, dismiss, screenshot, steps: int) -> str:
         r = fight(pg, log)
         log(f"  對戰結果：{'贏了' if r == 'menang' else '輸了'}")
         flag["kalah"] = flag["kalah"] or r == "kalah"
+        if r == "menang":
+            NO_FIGHT.clear()  # 打贏了（例：徒弟都打完），之前不肯打的（館主）重新挑戰
         # 記住擋路的訓練家：輸了就記下他的隊伍（下次出發前先檢查），贏了就刪掉
         blocks = load_blocks()
         if r == "kalah" and st.get("npcId"):
@@ -374,13 +513,23 @@ def run(page, log, set_auto, dismiss, screenshot, steps: int) -> str:
         rs.BATTLE_HOOK = None
 
 
+# 打倒過的訓練家數（存檔的 dikalahkan）：數量增加就是有進展
+JS_KALAH_N = """() => { const d = globalThis.__pwGame.dikalahkan;
+    return d instanceof Set || d instanceof Map ? d.size : Array.isArray(d) ? d.length : Object.keys(d || {}).length; }"""
+
+
 def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> str:
     last_key, tries = None, 0
+    kalah_n = page.evaluate(JS_KALAH_N)
     for _ in range(steps):
         talk_through(page)
         on_battle(page)
         if flag["kalah"]:
             return "kalah"
+        # 有打倒新的訓練家就算有進展（例：村合作社大樓裡一個一個打，中間來回寶可夢中心），重新計算嘗試次數
+        n = page.evaluate(JS_KALAH_N)
+        if n > kalah_n:
+            kalah_n, tries = n, 0
         if flag["latih"]:
             log(f"  遇到的訓練家沒有夠格的寶可夢能打 → 先去練 {flag['latih']}")
             go_train(page, log, set_auto, dismiss, screenshot, flag["latih"])
@@ -396,10 +545,18 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
             log(f"  同一個任務試了 {STEP_TRIES} 次都沒有進展，停下：{obj['teks']}")
             return "stuck"
         log(f"劇情：{obj['teks']}（目標 {obj['judul']}{'、NPC ' + obj['npc'] if obj['npc'] else ''}）")
+        if page.evaluate(JS_ABRA, False) is not None:
+            if abra_teleport(page, log, set_auto, dismiss):
+                tries = 0
+                continue
+            return "stuck"
         foes, who = obj_foes(obj)
         # 之前輸過的擋路訓練家（例如紫苑鎮往狩獵地帶出口前的地痞）：沒有能打贏的就先練等
         for bid, blk in load_blocks().items():
             bplan = plan_fight(page, blk["lawan"])
+            if bplan.get("heal") and obj["here"] != obj["peta"]:
+                if heal_now(page, log, dismiss):
+                    break
             if bplan["train"]:
                 t = bplan["train"]
                 blv = max(f["lv"] for f in blk["lawan"])
@@ -410,6 +567,12 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
         if foes:
             plan = plan_fight(page, foes)
             lv = max(f["lv"] for f in foes)
+            if plan.get("heal"):
+                if heal_now(page, log, dismiss):
+                    # 回中心回復不算「沒有進展」：路上被訓練家攔下打完、血又不夠時會一直回中心，
+                    # 算進去的話 3 次就被當成卡住（2026-12-04 往村合作社大樓找夏伯）。步數上限仍然擋得住無限循環
+                    tries = max(0, tries - 1)
+                    continue
             if plan["train"]:
                 t = plan["train"]
                 log(f"  {who} 最高 Lv{lv}，沒有屬性合適又高 {LV_GAP} 級以上的寶可夢 → 先練 {t['nama']} Lv{t['lv']}"
@@ -418,11 +581,41 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
                 return "train"
             if plan["pick"] and switch_active(page, plan["pick"]["i"]):
                 log(f"  對 {who}（最高 Lv{lv}）派 {plan['pick']['nama']} Lv{plan['pick']['lv']}（屬性評分 {plan['pick']['skor']}）")
+        # 道館／聯盟任務：任務目標是道館門口（在外面的地圖）。人已經在道館裡時，依序挑戰裡面的訓練家
+        # （館主要先打贏徒弟），不要再往外走
+        gym_peta = (obj.get("gym") or {}).get("peta")
+        in_gym = obj["here"] == gym_peta or (isinstance(gym_peta, list) and obj["here"] in gym_peta)
+        if in_gym:
+            c = challenge_blocker(page, log)
+            if c == "fight":
+                tries = 0
+                continue
+            if c == "heal" and heal_now(page, log, dismiss):
+                tries = 0
+                continue
+            if c == "talk":
+                tries = max(0, tries - 1)  # 換下一個訓練家不算卡住
+                continue
+            if c == "weak":
+                return _train_weak(page, log, set_auto, dismiss, screenshot)
+            # 打贏館主後的劇情動畫（例：娜姿送凱西）要等畫面都關掉才會播，任務才會換：先等一下再看
+            log("  道館裡沒有還沒打過的訓練家了，但任務沒有變；等劇情動畫")
+            dismiss(page)
+            talk_through(page)
+            time.sleep(4)
+            continue
+        if isinstance(gym_peta, str) and gym_peta:
+            # 道館任務、人不在道館裡：直接把道館當目的地（任務目標只是門口那一格，站上去不會自己進門）
+            if rs.travel(page, log, dismiss, gym_peta):
+                continue
         if obj["here"] != obj["peta"]:
             if not rs.travel(page, log, dismiss, obj["peta"]):
                 # 路上可能站著擋路的訓練家（關卡守衛：要主動跟他說話才會開打，他站的格子擋住出口）
                 c = challenge_blocker(page, log)
                 if c == "fight":
+                    continue
+                if c == "heal" and heal_now(page, log, dismiss):
+                    tries = max(0, tries - 1)
                     continue
                 if c == "weak":
                     return _train_weak(page, log, set_auto, dismiss, screenshot)
@@ -431,6 +624,12 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
             continue
         if obj["npc"]:
             if not approach_npc(page, log, obj["npc"], dismiss):
+                return "blocked"
+        elif obj["x"] is not None and (obj.get("titik") or {}).get("keluar") and (obj.get("titik") or {}).get("ke"):
+            # 任務地點是一扇門（例：「到紅蓮火山調查夏伯」指向紅蓮道館的門）：走上去就會換地圖，
+            # 直接把門後面的地圖當目的地（不然換了地圖會被當成走不到）
+            if not rs.travel(page, log, dismiss, obj["titik"]["ke"]):
+                log(f"  走不進任務地點的門（{obj['titik']['ke']}）")
                 return "blocked"
         elif obj["x"] is not None:
             r = rs._walk_map(page, [(obj["x"], obj["y"])], None, dismiss)
@@ -445,10 +644,19 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
             if c == "fight":
                 tries = 0  # 打訓練家算有進展
                 continue
+            if c == "heal" and heal_now(page, log, dismiss):
+                tries = 0
+                continue
+            if c == "talk":
+                continue  # 沒開打：算一次嘗試（STEP_TRIES 次後停下）
             if c == "weak":
                 return _train_weak(page, log, set_auto, dismiss, screenshot)
-            log("  任務沒有地點或 NPC，這張地圖上也沒有還沒打過的訓練家，不知道要做什麼")
-            return "stuck"
+            # 劇情動畫（瞬間移動、夢境等）播完任務才會換，剛讀到的可能是舊任務：等一下再看，連續 STEP_TRIES 次才算卡住
+            log("  任務沒有地點或 NPC，這張地圖上也沒有還沒打過的訓練家；等劇情動畫再看一次")
+            dismiss(page)
+            talk_through(page)
+            time.sleep(4)
+            continue
         time.sleep(1.0)
     return "selesai"
 
@@ -482,6 +690,13 @@ def main() -> None:
         print(json.dumps({"tujuan": obj, "lawanTugas": who or None, "rencana": plan, "penghalang": blocks},
                          ensure_ascii=False, indent=1))
         if args.go:
+            # 已經有別的腳本或監測正在走路（回中心、買東西、換練等地）：等它做完，最多 10 分鐘
+            t0 = time.time()
+            while sw.script_busy() and time.time() - t0 < 600:
+                time.sleep(3)
+            if sw.script_busy():
+                print(json.dumps({"hasil": "error", "pesan": "已經有其他腳本在執行（script.lock）"}, ensure_ascii=False))
+                return
             with sw.script_lock():  # 監測暫停回中心／買東西／開 Auto，避免兩個程式搶著操作
                 r = _go(page, sw, args.steps)
             print(json.dumps({"hasil": r}, ensure_ascii=False))

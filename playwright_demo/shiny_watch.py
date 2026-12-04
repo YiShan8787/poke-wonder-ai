@@ -203,8 +203,16 @@ JS_ANY_TARGET = """({radius}) => {
     return c ? {nama: c.n.nama, dex: c.n.dex, lv: c.n.mon.level ?? c.n.level, x: c.n.x, y: c.n.y, jarak: c.jarak, idx: 0} : null;
 }"""
 
-# 發現當下就把那隻寶可夢物件記為目標
-JS_PICK = """(idx) => { globalThis.__pwTarget = (globalThis.__pwCand || [])[idx] || null; return !!globalThis.__pwTarget; }"""
+# 發現當下就把那隻寶可夢物件記為目標。候選名單（__pwCand）是頁面上共用的，別的程式掃描後順序可能變了：
+# 那一格的種類不對時，改用種類＋座標找回同一隻
+JS_PICK = """([idx, dex, x, y]) => {
+    const c = globalThis.__pwCand || [];
+    let n = c[idx];
+    if (dex && (!n || n.dex !== dex))
+        n = c.filter(m => m.dex === dex).sort((a, b) => (Math.abs(a.x - x) + Math.abs(a.y - y)) - (Math.abs(b.x - x) + Math.abs(b.y - y)))[0];
+    globalThis.__pwTarget = n || null;
+    return !!globalThis.__pwTarget;
+}"""
 
 # 鎖定目標（等同玩家點選牠）；牠已不在野生名單中就回傳 false
 JS_LOCK = """() => {
@@ -235,6 +243,12 @@ JS_READY = """() => {
 # B 和 V 都會被忽略。一般對話用遊戲自己的 interaksi()（等同按 Enter）往下；選擇題對話則取消。
 JS_DISMISS = """() => {
     const g = globalThis.__pwGame, d = g?.dialog;
+    // 沒有對話框、但開著擋住行動的展示畫面（例：打贏道館後的「取得徽章」畫面 LayarLencana）→ 關掉
+    const L = g?.layarAktif;
+    if (!d?.terbuka && L && /Lencana|Hasil|Kabar|Evolusi|Hadiah/.test(L.constructor?.name || '')) {
+        try { if (typeof L.tutup === 'function') L.tutup(g); else L.kembali?.(g); } catch (e) { return false; }
+        return true;
+    }
     if (!d?.terbuka) return false;
     // 升級想學新招但已經有 4 招（g.lupaJurus）：新招比最弱的招強就學（忘掉最弱的；回復招式保留），否則放棄。
     // 用遊戲自己的流程：yakinLupaJurus(要忘的格) → 「YA」；放棄：tanyaBerhentiJurus() → 「YA」
@@ -331,6 +345,29 @@ def dismiss_dialogs(page, max_steps: int = 15) -> int:
     return n
 
 
+_way_check = [0.0]
+
+
+def catch_shiny_on_way(page) -> bool:
+    """走路途中（劇情、回中心、買東西、回練功地、換練等地）看到閃光就停下來抓，抓完 Auto 維持原狀、繼續走。
+    監測自己在走路時主迴圈停著，沒有這個的話路上的閃光會錯過。每秒最多掃一次。有處理回傳 True。"""
+    if time.time() - _way_check[0] < 1.0:
+        return False
+    _way_check[0] = time.time()
+    try:
+        scan = page.evaluate(JS_SCAN, {"radius": SCAN_RADIUS})
+    except PWError:
+        return False
+    if not scan.get("ok"):
+        return False
+    for t in scan["shiny"]:
+        if scan["batasMaks"] is not None and t["lv"] > scan["batasMaks"]:
+            continue
+        log(f"走路途中看到閃光 {t['nama']} Lv{t['lv']}，停下來抓")
+        return handle_target(page, t, False, auto_after=False) != "別的程式正在抓"
+    return False
+
+
 def handle_learn(page) -> None:
     """處理「學新招／忘記哪個招式」（JS_DISMISS 裡的最優解），並寫紀錄。"""
     was_auto = auto_on(page)
@@ -354,14 +391,47 @@ CATCH_LOCK_MAX = 180  # 鎖最多有效幾秒（程式當掉留下的舊鎖不�
 
 def catch_lock(on: bool) -> None:
     """監測在抓閃光／圖鑑目標時上鎖：其他程式（劇情、練等規劃、買東西）不開 Auto、不移動角色。"""
-    try:
-        if on:
-            with open(CATCH_LOCK, "w", encoding="utf-8") as f:
-                f.write(f"{os.getpid()} {time.time()}")
-        elif os.path.exists(CATCH_LOCK):
-            os.remove(CATCH_LOCK)
-    except OSError:
-        pass
+    for _ in range(10):  # 別的程式剛好在讀鎖檔時（Windows）寫入／刪除會失敗：重試幾次
+        try:
+            if on:
+                with open(CATCH_LOCK, "w", encoding="utf-8") as f:
+                    f.write(f"{os.getpid()} {time.time()}")
+            elif os.path.exists(CATCH_LOCK):
+                os.remove(CATCH_LOCK)
+            return
+        except OSError:
+            time.sleep(0.2)
+
+
+def catch_lock_acquire() -> bool:
+    """搶捕捉鎖（建立檔案是原子動作）：監測和劇情／走路的程式同時看到同一隻閃光時，只有一個去抓。
+    自己已經拿著、或舊鎖失效（超過 CATCH_LOCK_MAX 秒、程式已結束）都算拿到。"""
+    for _ in range(3):
+        try:
+            fd = os.open(CATCH_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {time.time()}".encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                with open(CATCH_LOCK, encoding="utf-8") as f:
+                    pid, ts = f.read().split()
+                pid, ts = int(pid), float(ts)
+            except (OSError, ValueError):
+                time.sleep(0.2)  # 對方剛建立、還沒寫完
+                continue
+            if pid == os.getpid():
+                return True
+            if time.time() - ts > CATCH_LOCK_MAX or not _pid_alive(pid):
+                try:
+                    os.remove(CATCH_LOCK)
+                except OSError:
+                    time.sleep(0.2)
+                continue
+            return False
+        except OSError:
+            time.sleep(0.2)
+    return False
 
 
 def wait_catch_lock() -> None:
@@ -394,12 +464,20 @@ class script_lock:
         return self
 
     def __exit__(self, *exc):
-        try:
-            with open(SCRIPT_LOCK, encoding="utf-8") as f:
-                if f.read().strip() == str(os.getpid()):
+        # 先讀完、關檔再刪：Windows 不能刪除還開著的檔案（舊版在 with open 裡面刪，永遠刪不掉，
+        # 監測自己走過一趟之後鎖就一直留著它的 PID，劇情腳本等 10 分鐘後放棄）。
+        # 別的程式剛好在讀鎖檔時也會刪不掉，所以重試幾次
+        for _ in range(10):
+            try:
+                with open(SCRIPT_LOCK, encoding="utf-8") as f:
+                    mine = f.read().strip() == str(os.getpid())
+                if mine:
                     os.remove(SCRIPT_LOCK)
-        except (OSError, ValueError):
-            pass
+                return False
+            except FileNotFoundError:
+                return False
+            except (OSError, ValueError):
+                time.sleep(0.2)
         return False
 
 
@@ -413,14 +491,29 @@ def script_busy() -> bool:
     return pid != os.getpid() and _pid_alive(pid)
 
 
+# 直接呼叫遊戲的 Auto 開關（V 鍵也是呼叫這兩個函式）。只靠按 V 的話，鍵盤焦點不在遊戲畫面時按了沒反應：
+# 2026-12-04 閃光隆隆石、閃光地鼠都因為「無法關閉 Auto」被出戰寶可夢打倒。
+#   關：auto.berhenti() 沒有任何條件，一定關得掉
+#   開：auto.mulai() 要在沒有畫面開著、沒在走路、不在訓練家對戰時才會開（和按 V 一樣）
+JS_SET_AUTO = """(want) => {
+    const a = globalThis.__pwGame?.auto;
+    if (!a) return false;
+    if (!!a.aktif === want) return true;
+    try { want ? a.mulai({diam: true}) : a.berhenti('Dimatikan'); } catch (e) {}
+    return !!a.aktif === want;
+}"""
+
+
 def set_auto(page, want: bool, tries: int = 10) -> bool:
     if want:
         wait_catch_lock()  # 別的程式正在抓寶可夢時開 Auto，出戰寶可夢會把目標（閃光！）打倒
     for _ in range(tries):
         if auto_on(page) == want:
             return True
-        dismiss_dialogs(page)  # 對話框開著時 V 鍵無效
-        page.keyboard.press("v")
+        dismiss_dialogs(page)  # 對話框開著時開不了
+        if page.evaluate(JS_SET_AUTO, want):
+            return True
+        page.keyboard.press("v")  # 備用
         time.sleep(1.5)
     return auto_on(page) == want
 
@@ -658,15 +751,20 @@ def prepare_dex(page, target: dict, lead_lv: int) -> str | None:
     return None
 
 
-def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny", lead_lv: int = 0) -> str:
+def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny", lead_lv: int = 0,
+                  auto_after: bool = True) -> str:
+    """抓一隻目標。auto_after=True：結束後一定把 Auto 開回來（監測練等中）；
+    False：Auto 回到原本的狀態（走路途中抓閃光，Auto 本來就關著，不要自己打開）。"""
     mode = MODES[kind]
-    page.evaluate(JS_PICK, target["idx"])
+    # 先搶捕捉鎖：監測和走路的程式可能同時看到同一隻閃光
+    if not catch_lock_acquire():
+        return "別的程式正在抓"
+    page.evaluate(JS_PICK, [target["idx"], target.get("dex"), target.get("x"), target.get("y")])
     need = f"，已有 {target['punya']}／需要 {target['butuh']} 隻" if "butuh" in target else ""
     log(f"★ 發現{mode['label']}目標：{target['nama']} (#{target['dex']}) Lv{target['lv']}，距離 {target['jarak']} 格{need}")
     was_auto = auto_on(page)
     prev_ball = page.evaluate("() => globalThis.__pwGame.jenisBola")
     result = "未知"
-    catch_lock(True)
     try:
         if was_auto:
             log("  已關閉 Auto" if set_auto(page, False) else "  ⚠ 無法關閉 Auto，仍嘗試丟球")
@@ -695,9 +793,12 @@ def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny", lead_l
             release_companion(page)
             dismiss_dialogs(page)
             restore_ball(page, prev_ball)
-            ok = set_auto(page, True)
-            _auto_pending[0] = not ok  # 沒開回的話，主迴圈會每 30 秒再試
-            log(f"  結果：{result}；Auto {'已開回' if ok else '⚠ 無法開回（請手動按 V）'}")
+            if auto_after or was_auto:
+                ok = set_auto(page, True)
+                _auto_pending[0] = not ok  # 沒開回的話，主迴圈會每 30 秒再試
+                log(f"  結果：{result}；Auto {'已開回' if ok else '⚠ 無法開回（請手動按 V）'}")
+            else:
+                log(f"  結果：{result}；繼續走")
             if mode["shots"]:
                 log(f"  截圖：{screenshot(page, 'after')}")
         except PWError as e:
@@ -713,6 +814,7 @@ _dex_cooldown: dict[int, float] = {}  # 圖鑑目標沒抓到 → 這個種類�
 _dex_last = [0.0]                     # 上次圖鑑捕捉結束的時間（DEX_GAP 用）
 SHOP_RETRY = 1800                     # 買球失敗（錢不夠、走不到商店）後隔多久再試
 _evo_at = [time.time() + 60]          # 下次檢查後排隊員進化的時間
+_busy_was = [False]                   # 上一輪看到的腳本鎖狀態（變化時寫紀錄）
 _shop_retry = [0.0]
 DEX_COOLDOWN = 600
 _auto_retry_at = [0.0]
@@ -788,7 +890,8 @@ def maybe_idle_train(page) -> None:
         set_auto(page, True)
         return
     log(f"掛機閒置超過 {IDLE_TRAIN // 60} 分鐘（Auto 關著、沒移動），去練等")
-    train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, rows[0])
+    with script_lock():
+        train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, rows[0])
 
 
 def maybe_replan(page) -> None:
@@ -811,7 +914,8 @@ def maybe_replan(page) -> None:
         return
     log(f"重算練等地：目前 {cur['nama'] + '＠' + cur['judul'] + ' 評分 ' + str(cur['skor']) if cur else '（不在排名內）'}，"
         f"最佳 {best['nama']}＠{best['judul']} 評分 {best['skor']}，換過去")
-    train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, best)
+    with script_lock():
+        train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, best)
 
 
 def retry_auto(page) -> None:
@@ -856,6 +960,9 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     continue
 
                 busy = script_busy()  # 劇情／練等規劃等腳本正在操作：不跑回中心、買東西、開 Auto
+                if busy != _busy_was[0]:
+                    _busy_was[0] = busy
+                    log("偵測到劇情／練等腳本執行中，暫停回中心、買東西、圖鑑捕捉" if busy else "腳本結束，恢復自動處理")
                 if not busy:
                     retry_auto(page)
                 # 升級學新招（已有 4 招）的畫面一跳出來就處理，不然對話框開著角色不能動、Auto 停住
@@ -871,7 +978,9 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                 act = spot_watch.observe(page, scan["wb"]) if back and not busy and not dry_run else None
                 if act:
                     trip = return_spot.go_back if act == "back" else return_spot.go_heal
-                    if not trip(page, log, set_auto, dismiss_dialogs, screenshot):
+                    with script_lock():  # 監測自己走路時也上鎖：劇情腳本會等它走完才開始
+                        ok = trip(page, log, set_auto, dismiss_dialogs, screenshot)
+                    if not ok:
                         spot_watch.failed()
                     continue
                 # 定期重算最佳練等地（只在 Auto 開著、不在世界王、隊伍沒倒下時）
@@ -887,7 +996,8 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                         t0 = time.time()
                         while time.time() - t0 < 60 and page.evaluate("() => !!globalThis.__pwGame.tarung?.aktif"):
                             time.sleep(1)
-                        return_spot.evolve_pending(page, log, dismiss_dialogs)
+                        with script_lock():
+                            return_spot.evolve_pending(page, log, dismiss_dialogs)
                         release_companion(page)
                         set_auto(page, True)
                         continue
@@ -898,7 +1008,9 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                 if back and not busy and not dry_run and scan["auto"] and not scan["wb"] \
                         and not (scan.get("tim") or {}).get("pingsan") and time.time() >= _shop_retry[0] \
                         and return_spot.need_shop(page):
-                    if not return_spot.go_shop(page, log, set_auto, dismiss_dialogs, screenshot):
+                    with script_lock():
+                        shopped = return_spot.go_shop(page, log, set_auto, dismiss_dialogs, screenshot)
+                    if not shopped:
                         _shop_retry[0] = time.time() + SHOP_RETRY
                     continue
                 if not scan["lewatShiny"] and not warned_lewat:

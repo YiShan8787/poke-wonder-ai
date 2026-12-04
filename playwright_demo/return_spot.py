@@ -43,7 +43,8 @@ JS_PLACE = """() => {
     return {peta: g.peta.nama, ruang: g.peta.prop?.ruang || null, x: p.x, y: p.y,
             auto: !!g.auto?.aktif, titik: g.auto?.aktif ? g.auto.titik || null : null,
             liar: (g.peta.pokemonLiar || []).length, judul: g.judulPeta?.(g.peta.nama) || g.peta.nama,
-            gerak: !!p.bergerak, sibuk: !!g.sibuk, tarung: !!g.tarung?.aktif, tanding: !!g.tanding,
+            gerak: !!p.bergerak, sibuk: !!g.sibuk || !!g.dialog?.terbuka || !!g.jeda,  // 對話框開著角色不能動
+            tarung: !!g.tarung?.aktif, tanding: !!g.tanding,
             pingsan: (g.tim || []).filter(m => m && m.hp <= 0).length,
             lead: (m => m && {pribadi: m.pribadi, nama: m.nama, dex: m.dex})(g.tim?.[g.aktif]),
             tim: (g.tim || []).map(m => ({pribadi: m.pribadi, hp: m.hp, maks: m.stat?.hp || 1})),
@@ -87,8 +88,9 @@ JS_ROUTE = """([from, to, banned]) => {
     });
 }"""
 
+# 遊戲的尋路 jalurKe 預設最多搜尋 900 格；大片空地的地圖（狩獵地帶 48×40）走到遠處會超過上限被判定「沒路」，所以放大到 5000
 JS_NEXT = """([tx, ty]) => { const g = globalThis.__pwGame;
-    try { return g.jalurKe(g.pemain, tx, ty) || null; } catch (e) { return null; } }"""
+    try { return g.jalurKe(g.pemain, tx, ty, 5000) || null; } catch (e) { return null; } }"""
 
 JS_HEAL = """() => {
     const g = globalThis.__pwGame;
@@ -264,6 +266,12 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
                 continue  # 訓練家對戰（story_step 掛上的對戰處理）
             time.sleep(0.5)
             continue
+        # 路上看到閃光：停下來抓，抓完繼續走（每秒最多掃一次）
+        try:
+            if _sw.catch_shiny_on_way(page):
+                continue
+        except Exception:
+            pass
         if s["tarung"]:
             # 野生寶可夢纏住：叫回出戰寶可夢、照樣走開（等它結束可能永遠等不到）
             page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif && !globalThis.__pwGame.pendamping?.dipanggil) t.panggil(); } catch (e) {} }")
@@ -303,6 +311,22 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
         _step(page, key, s)
         stuck = stuck + 1 if pos == last else 0
         last = pos
+        if stuck and stuck % 2 == 1:
+            # 遊戲小毛病：角色撞牆後，第一次按某些方向會被吃掉（顯示移動中但沒動）。先輕點反方向轉身再走
+            opp = {"ArrowUp": "ArrowDown", "ArrowDown": "ArrowUp", "ArrowLeft": "ArrowRight", "ArrowRight": "ArrowLeft"}[key]
+            page.keyboard.down(opp)
+            time.sleep(0.06)
+            page.keyboard.up(opp)
+            time.sleep(0.3)
+        if stuck and stuck % 2 == 0:
+            # 尋路說能走、實際卻走不動的格子（例：寶可夢中心門口下方）：往旁邊閃一步，換個位置重新尋路
+            side = {"ArrowUp": "ArrowLeft", "ArrowDown": "ArrowLeft", "ArrowLeft": "ArrowUp",
+                    "ArrowRight": "ArrowUp"}[key] if stuck % 4 == 2 else \
+                {"ArrowUp": "ArrowRight", "ArrowDown": "ArrowRight", "ArrowLeft": "ArrowDown",
+                 "ArrowRight": "ArrowDown"}[key]
+            s2 = _state(page)
+            if s2:
+                _step(page, side, s2)
         if stuck > STUCK_STEPS:
             return "blocked"
     return "timeout"

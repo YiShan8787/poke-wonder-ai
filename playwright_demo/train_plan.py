@@ -38,8 +38,12 @@ JS_RANK = """([onlyLead]) => {
     const out = [];
     g.tim.forEach((mon, ti) => {
         if (!mon || (onlyLead && ![mon.nama, D.spesies(mon.dex)?.nama].includes(onlyLead) && g.judulPokemon?.(mon) !== onlyLead)) return;
-        const moves = mon.jurus.map(id => D.dataJurus(id)).filter(j => j && j.power && j.kat !== 'status');
+        const all = mon.jurus.map(id => D.dataJurus(id)).filter(Boolean);
+        const moves = all.filter(j => j.power && j.kat !== 'status');
         if (!moves.length) return;
+        // 有吸取（終極吸取等）或回復招式（月光等）的：Auto 打一打會自己補血，很少撤回中心。
+        // 睡覺（istirahat）不算：睡著的兩回合被野生寶可夢白打，白海獅帶睡覺一樣常撤回中心
+        const sustain = all.some(j => (j.efek || []).some(e => ['serap', 'pulih'].includes(e.jenis)));
         for (const [m, liar] of wild) {
             let W = 0, rate = 0, lvSum = 0, threat = 0, over = 0, effSum = 0;
             const best = {};
@@ -69,8 +73,9 @@ JS_RANK = """([onlyLead]) => {
             if (!W) continue;
             const avgLv = lvSum / W;
             if (avgLv > mon.level + 3) continue;
-            const safe = 1 - 0.6 * threat / W - 0.4 * over / W;
-            out.push({ti, nama: mon.nama, lv: mon.level, peta: m, judul: g.judulPeta(m), avgLv: +avgLv.toFixed(1),
+            // 被剋的比例超過 40% 的地方（例：雙子島的冰屬性對草系）打對折：一直被剋、跑中心，實際效率很差
+            const safe = (1 - 0.6 * threat / W - 0.4 * over / W) * (threat / W > 0.4 ? 0.5 : 1);
+            out.push({ti, nama: mon.nama, lv: mon.level, peta: m, judul: g.judulPeta(m), avgLv: +avgLv.toFixed(1), sustain,
                       eff: +(effSum / W).toFixed(2), threat: Math.round(100 * threat / W),
                       skor: +(rate / W * Math.max(0.1, safe)).toFixed(1), jurus: Object.keys(best)});
         }
@@ -88,12 +93,32 @@ JS_WILD_CENTER = """() => {
 }"""
 
 JS_ROUTE_OK = """([from, to]) => { const f = """ + rs.JS_ROUTE + """; return !!(from === to || f([from, to, []])); }"""
+# 到最近寶可夢中心要換幾次地圖（走不到回傳 null）
+JS_PC_HOPS = """([from]) => { const f = """ + rs.JS_ROUTE + """; const r = f([from, '@pc', []]); return r ? r.length : null; }"""
+
+# 撤回中心的時間成本：出戰寶可夢 HP 低於 25% 就回中心回復再走回來，這段時間沒有經驗。
+#   實測（蚊香君＠紅蓮火山口，離中心 6 張地圖）：每打約 3.5 分鐘就撤一次，來回 2.5 分鐘 → 只有 58% 的時間在練。
+#   有效率＝練的時間 ÷（練的時間＋來回時間）；沒有吸取／回復招式的撐得短，有的撐得久。
+TRAIN_SEC = {True: 1200, False: 210}  # 撤一次之前能打多久（秒）：有／沒有吸取或回復招式
+HOP_SEC = 25                          # 每換一張地圖，來回多花的秒數
 
 
 def rank(page, only_lead: str | None = None) -> list:
     rows = page.evaluate(JS_RANK, [only_lead])
     here = rs._state(page)["peta"]
-    return [r for r in rows if page.evaluate(JS_ROUTE_OK, [here, r["peta"]])]
+    rows = [r for r in rows if page.evaluate(JS_ROUTE_OK, [here, r["peta"]])]
+    hops = {}
+    for r in rows:
+        if r["peta"] not in hops:
+            hops[r["peta"]] = page.evaluate(JS_PC_HOPS, [r["peta"]])
+        h = hops[r["peta"]] if hops[r["peta"]] is not None else 10
+        # 野生的等級越接近、越多隻剋牠，掉血越快、撐得越短（實測那次等級差 19、沒有被剋）
+        gap = max(0.3, min(2.0, (r["lv"] - r["avgLv"]) / 19))
+        t = TRAIN_SEC[bool(r.get("sustain"))] * gap * (1 - 0.5 * r["threat"] / 100)
+        r["pcHop"] = h
+        r["skorMentah"] = r["skor"]
+        r["skor"] = round(r["skor"] * t / (t + HOP_SEC * h), 1)
+    return sorted(rows, key=lambda r: -r["skor"])
 
 
 def switch_lead(page, log, ti: int, dismiss) -> bool:
@@ -108,7 +133,8 @@ def switch_lead(page, log, ti: int, dismiss) -> bool:
 
 def go(page, log, set_auto, dismiss, screenshot, plan: dict) -> bool:
     log(f"練等規劃：{plan['nama']} Lv{plan['lv']} → {plan['judul']}（{plan['peta']}），野生平均 Lv{plan['avgLv']}，"
-        f"屬性相剋 ×{plan['eff']}，會剋牠的 {plan['threat']}%，評分 {plan['skor']}")
+        f"屬性相剋 ×{plan['eff']}，會剋牠的 {plan['threat']}%，"
+        f"{'有' if plan.get('sustain') else '沒有'}吸取／回復招式，離中心 {plan.get('pcHop', '?')} 張地圖，評分 {plan['skor']}")
     set_auto(page, False)
     dismiss(page)
     s = rs._state(page)
@@ -147,6 +173,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="最佳練等地＋出戰寶可夢")
     ap.add_argument("--go", action="store_true", help="換出戰、走過去、開 Auto")
     ap.add_argument("--lead", help="指定出戰寶可夢（英文名，例如 Vileplume）")
+    ap.add_argument("--peta", help="指定地圖代號（例如 gua_diglett＝地鼠洞窟），只在這張地圖練")
     ap.add_argument("--top", type=int, default=8)
     args = ap.parse_args()
     from playwright.sync_api import sync_playwright
@@ -160,6 +187,8 @@ def main() -> None:
             print("拿不到遊戲物件")
             return
         rows = rank(page, args.lead)
+        if args.peta:
+            rows = [r for r in rows if r["peta"] == args.peta]
         print(json.dumps(rows[:args.top], ensure_ascii=False, indent=1))
         if args.go and rows:
             with sw.script_lock():  # 監測暫停自己的回中心／買東西，避免兩個程式搶著操作
