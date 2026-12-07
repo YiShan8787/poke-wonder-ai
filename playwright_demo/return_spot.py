@@ -66,9 +66,17 @@ JS_ROUTE = """([from, to, banned]) => {
     // 劇情關卡（遊戲 data/gerbang.js，例：蔚藍市往西要先拿「jalan_barat」、河道往岔路要劇情「r2.lorong」）：
     // 關著的出口不走。2026-12-07 練等地選到這些出口後面的地圖，每次都走到出口被擋回來
     const G = globalThis.__pwGerbang;
-    const shut = (m, n) => { try { return !!G && G.GERBANG.some(x => x.peta === m && x.ke === n && G.gerbangTutup(g, x)); }
-                             catch (e) { return false; } };
-    const exits = m => (P[m]?.objek || []).filter(o => (o.type === 'pintu' || o.type === 'keluar') && P[prop(o, 'ke_map')]);
+    // 關卡有 area（擋住的格子範圍 [x1,y1,x2,y2]）時，只擋範圍裡的出口：河道往岔路有兩個出口，
+    // 阿筆擋的是北邊那個（lorong_bugsy），2026-12-07 整條路被當成關著，從中心回不了岔路
+    const tile = v => Math.floor(v / 16);
+    const kena = (o, a) => { const x1 = tile(o.x), y1 = tile(o.y),
+            x2 = x1 + Math.max(1, Math.round((o.width || 16) / 16)) - 1, y2 = y1 + Math.max(1, Math.round((o.height || 16) / 16)) - 1;
+        return x1 <= a[2] && x2 >= a[0] && y1 <= a[3] && y2 >= a[1]; };
+    const tutupO = (m, o) => { try { const n = prop(o, 'ke_map');
+            return !!G && G.GERBANG.some(x => x.peta === m && x.ke === n && (!x.area || kena(o, x.area)) && G.gerbangTutup(g, x)); }
+        catch (e) { return false; } };
+    const exits = m => (P[m]?.objek || []).filter(o => (o.type === 'pintu' || o.type === 'keluar') && P[prop(o, 'ke_map')]
+        && !tutupO(m, o));
     // to = '@pc'：最近的寶可夢中心（或有護士的地圖，例：聯盟大廳）；'@mart'：最近的友好商店
     const nurse = m => (P[m]?.objek || []).some(o => o.type === 'npc' && prop(o, 'layanan') === 'rawat');
     const goal = m => to === '@pc' ? (P[m]?.prop?.ruang === 'pokecenter' || nurse(m))
@@ -80,7 +88,7 @@ JS_ROUTE = """([from, to, banned]) => {
         if (goal(m)) { end = m; break; }
         for (const o of exits(m)) {
             const n = prop(o, 'ke_map');
-            if (prev.has(n) || bad.has(m + '>' + n) || shut(m, n)) continue;
+            if (prev.has(n) || bad.has(m + '>' + n)) continue;
             prev.set(n, m); q.push(n);
         }
     }

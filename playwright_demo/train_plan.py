@@ -188,14 +188,45 @@ def go(page, log, set_auto, dismiss, screenshot, plan: dict) -> bool:
 # 在任務地圖打倒指定的野生寶可夢，每隻 35% 掉任務道具（連續 3 次沒掉保證掉），Auto 打倒的也算
 # （battle/tarung.js 打倒野生就呼叫 alur.sq.dropLokal）；任務進行中目標的出現率 ×3。進度＝背包裡那個道具的數量。
 # 任務文字寫「夜晚」的，目標只在晚上出現（遊戲時間：晚上、白天各 60 分鐘輪流）。
-JS_FARM = """() => { const g = globalThis.__pwGame, sq = g?.alur?.sq;
+JS_FARM = """async () => { const g = globalThis.__pwGame, sq = g?.alur?.sq;
     if (!sq?.aktif || !g.waktu) return null;
+    // 主線要抓好幾隻再交出去的（例：「在蔚藍海灘收服7隻呆呆王」交給阿筆，遊戲 quest_w2.js 的 QUEST_W2.bugsy、
+    // dexCeritaAktif）：在任務地圖開 Auto，監測看到就抓；進度＝擁有幾隻（不含閃光、最愛）
+    try {
+        const W = globalThis.__pwQW2 || (globalThis.__pwQW2 = await import('/src/data/quest_w2.js'));
+        const k = g.waktu.keadaan();
+        for (const v of Object.values(W.QUEST_W2 || {})) {
+            if (!v?.peta || !v.dex) continue;
+            const dex = W.dexCeritaAktif(f => g.cerita.ada(f), v.peta) || [];
+            if (!dex.length) continue;
+            const ada = [...g.tim, ...g.pc.semua()].filter(m => m && dex.includes(m.dex) && !m.favorit
+                && !(globalThis.__pwShinyMod?.varianMon?.(m) > 0)).length;
+            if (ada >= v.jumlah) continue;
+            return {id: v.id, jenis: 'cerita', peta: v.peta, item: null, dex,
+                    nama: dex.map(d => String(g.data?.spesies?.(d)?.nama || d)).join('、'),
+                    judul: g.dunia?.peta?.[v.peta]?.prop?.judul || v.peta, ada, jumlah: v.jumlah,
+                    teks: g.cerita?.tujuan?.teks || '', perlu: null,
+                    fase: k.fase, sisaMenit: Math.round(k.sisa / 60000), waktuOk: true};
+        }
+    } catch (e) {}
     for (const q of sq.aktif()) {
-        if (q.jenis !== 'item' || sq.siap(q) || !q.target?.peta) continue;
+        if (!['item', 'tangkap'].includes(q.jenis) || sq.siap(q) || !q.target?.peta) continue;
         const teks = (sq.tujuanAktif?.(q)?.teks) || '';
         const perlu = /malam|夜晚|night/i.test(teks) ? 'malam' : /siang|白天|day/i.test(teks) ? 'siang' : null;
         const k = g.waktu.keadaan();
-        return {id: q.id, peta: q.target.peta, item: q.target.item, dex: q.target.dex || [],
+        if (q.jenis === 'tangkap') {
+            // 捕捉類（例：「捕捉 0/2 安瓢蟲, 0/1 蜻蜻蜓 白天」）：在任務地圖開 Auto，監測看到目標種類就抓
+            // （進度是接任務之後抓到的隻數，遊戲 sub_quest_alur 的 hitungan）
+            const h = sq.hitungan(q).filter(x => x.ada < x.jumlah);
+            const dex = h.flatMap(x => [x.dex, ...(q.target.mon.find(m => m.dex === x.dex)?.juga || [])]);
+            return {id: q.id, jenis: 'tangkap', peta: q.target.peta, item: null, dex,
+                    nama: h.map(x => String(g.data?.spesies?.(x.dex)?.nama || x.dex)).join('、'),
+                    judul: g.dunia?.peta?.[q.target.peta]?.prop?.judul || q.target.peta,
+                    ada: sq.hitungan(q).reduce((s, x) => s + Math.min(x.ada, x.jumlah), 0),
+                    jumlah: sq.hitungan(q).reduce((s, x) => s + x.jumlah, 0), teks, perlu,
+                    fase: k.fase, sisaMenit: Math.round(k.sisa / 60000), waktuOk: !perlu || perlu === k.fase};
+        }
+        return {id: q.id, jenis: 'item', peta: q.target.peta, item: q.target.item, dex: q.target.dex || [],
                 nama: String(g.tas.info?.(q.target.item)?.nama || q.target.item),
                 judul: g.dunia?.peta?.[q.target.peta]?.prop?.judul || q.target.peta,
                 ada: g.tas.jumlah(q.target.item), jumlah: q.target.jumlah, teks, perlu,

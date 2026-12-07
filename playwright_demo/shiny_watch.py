@@ -173,6 +173,24 @@ JS_SCAN = """async ({radius}) => {
         }
         return n;
     };
+    // 捕捉類支線任務（例：在河道抓 2 隻安瓢蟲、1 隻蜻蜻蜓）在這張地圖還要抓的種類：不管已經有沒有都要抓
+    const sq = g.alur?.sq, misi = new Set();
+    try {
+        for (const q of sq?.aktif?.() || []) {
+            if (q.jenis !== 'tangkap' || (q.target.peta && q.target.peta !== g.peta?.nama)) continue;
+            for (const h of sq.hitungan(q)) if (h.ada < h.jumlah)
+                for (const d of [h.dex, ...(q.target.mon.find(m => m.dex === h.dex)?.juga || [])]) misi.add(d);
+        }
+    } catch (e) {}
+    // 主線要抓好幾隻再交出去的（例：在蔚藍海灘收服 7 隻呆呆王交給阿筆，遊戲 quest_w2.js 的 dexCeritaAktif）
+    try {
+        const W = globalThis.__pwQW2 || (globalThis.__pwQW2 = await import('/src/data/quest_w2.js'));
+        for (const v of Object.values(W.QUEST_W2 || {})) {
+            if (!v?.peta || v.peta !== g.peta?.nama) continue;
+            const dex = W.dexCeritaAktif(f => g.cerita.ada(f), v.peta) || [];
+            if (dex.reduce((s, d) => s + (punyaN[d] || 0), 0) < (v.jumlah || 1)) dex.forEach(d => misi.add(d));
+        }
+    } catch (e) {}
     const found = [], baru = [];
     for (const n of g.spawn.daftar || []) {
         if (!n.mon || n.__pwTried) continue;
@@ -194,10 +212,13 @@ JS_SCAN = """async ({radius}) => {
                 .map(j => g.data.efektif(j.tipe, tt)));
             bahaya = ancam >= 2 || serang <= 0.5;
         }
+        // 任務要抓的不看屬性危險（出戰寶可夢是練等選的，任務目標常常剋牠），只看捕捉上限
+        if (misi.has(n.dex) && (batasMaks === null || lv <= batasMaks)) { baru.push({n, info: {...info, punya, butuh, misi: true}}); continue; }
         if (punya < butuh && !bahaya && (batasMaks === null || lv <= batasMaks)) baru.push({n, info: {...info, punya, butuh}});
     }
     found.sort((a, b) => a.info.jarak - b.info.jarak);
-    baru.sort((a, b) => a.info.jarak - b.info.jarak);
+    // 任務目標排在圖鑑目標前面
+    baru.sort((a, b) => (!!b.info.misi - !!a.info.misi) || a.info.jarak - b.info.jarak);
     // 記住物件本身，之後不靠座標找回；閃光在前、圖鑑目標在後
     globalThis.__pwCand = [...found, ...baru].map(f => f.n);
     const shiny = found.map((f, i) => ({...f.info, idx: i}));
@@ -1174,11 +1195,18 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                 safe = lead.get("hp", 0) >= lead.get("maks", 1) * DEX_MIN_HP and not lead.get("pingsan") \
                     and time.time() - _dex_last[0] >= DEX_GAP
                 dex_targets = [t for t in dex_targets if lead.get("lv", 0) - t["lv"] >= DEX_MIN_LV_GAP]
+                # 捕捉類支線任務的目標：關掉圖鑑捕捉（--no-dex）時也抓、精靈球不夠也抓（任務用高級球／超級球）
+                misi = [t for t in scan["dexBaru"] if t.get("misi") and _dex_cooldown.get(t["dex"], 0) < time.time()
+                        and lead.get("lv", 0) - t["lv"] >= DEX_MIN_LV_GAP]
+                if misi:
+                    dex_targets = misi
                 # 世界王活動中不抓（wb_watch 會關 Auto 傳送過去，兩邊會互搶 Auto）
-                if dex and not busy and not handled and scan["auto"] and not scan["wb"] and dex_targets and safe:
+                if (dex or misi) and not busy and not handled and scan["auto"] and not scan["wb"] and dex_targets and safe:
                     t = dex_targets[0]
                     _dex_last[0] = time.time()
-                    if handle_target(page, t, dry_run, "dex", lead.get("lv", 0)) != "捕捉成功":
+                    if t.get("misi"):
+                        log(f"支線任務要抓的 {t['nama']} Lv{t['lv']}，距離 {t['jarak']} 格")
+                    if handle_target(page, t, dry_run, "quest" if t.get("misi") else "dex", lead.get("lv", 0)) != "捕捉成功":
                         # 抓不到的種類（例如在水上走不過去）冷卻一陣子，免得 Auto 一直被關掉
                         _dex_cooldown[t["dex"]] = time.time() + DEX_COOLDOWN
                     _dex_last[0] = time.time()  # 從這次結束起算間隔

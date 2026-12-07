@@ -59,10 +59,22 @@ JS_OBJ = """async () => {
     const g = globalThis.__pwGame, T = await import('/src/data/tujuan.js');
     const tj = g.cerita?.tujuan;
     if (!tj) return null;
+    // 任務只寫座標、那一格站著劇情登記的 NPC（例：「把 7 隻呆呆王交給阿筆」指向 bugsy_samping 站的格子）：
+    // 當成任務 NPC（走到旁邊說話；不是訓練家就不套道館等級門檻）
+    let diTitik = null;
+    if (!tj.npc && Number.isInteger(tj.x)) {
+        diTitik = (g.cerita?.npc || []).find(x => x.peta === (tj.peta || g.peta.nama) && x.x === tj.x && x.y === tj.y
+            && x.peran !== 'pelatih' && (() => { try { return g.cerita.cek(x.syarat || ''); } catch (e) { return false; } })()) || null;
+    }
     let gym = null;
     try {
-        let a = T.gymTujuan(tj, g.cerita?.keadaanLencana);
-        if (!a && Number.isInteger(tj.x)) {
+        // 任務 NPC 不是訓練家（支線任務的 NPC、劇情登記的 NPC 角色不是 pelatih）：要做的是說話／接任務，
+        // 不是對戰，不套道館的等級門檻（2026-12-07「到河道找阿筆的弟子」「到河道北邊找阿筆」都被遊戲歸在
+        // 阿筆道館 Lv104+，腳本因此先去練等）
+        const defNpc = tj.npc ? (g.cerita?.npc || []).find(x => x.id === tj.npc) : diTitik;
+        const sqNpc = /^sq_/.test(tj.npc || '') || (!!defNpc && defNpc.peran !== 'pelatih');
+        let a = sqNpc ? null : T.gymTujuan(tj, g.cerita?.keadaanLencana);
+        if (!a && !sqNpc && Number.isInteger(tj.x)) {
             // 任務文字已經翻成中文，gymTujuan 的對照表對不上：改看任務目標那一格的門通到哪張地圖（gym_xxx）
             const G = await import('/src/data/gym.js'), P = g.dunia?.peta?.[tj.peta || g.peta.nama];
             const prop = (o, k) => (o.properties || []).find(q => q.name === k)?.value;
@@ -90,7 +102,8 @@ JS_OBJ = """async () => {
     } catch (e) {}
     let titik = null;
     try { titik = T.titikTujuan(g); } catch (e) {}
-    const n = tj.npc ? (g.npc || []).find(x => x.idCerita === tj.npc) : null;
+    const npcId = tj.npc || diTitik?.id || null;
+    const n = npcId ? (g.npc || []).find(x => x.idCerita === npcId) : null;
     const lvTim = t => Math.max(0, ...(t || []).map(m => m.level || (Array.isArray(m) ? m[1] : 0) || 0));
     // 打過了沒：四天王／冠軍看聯盟這一輪的進度（cerita 的 'liga.putaran' = "liga_1:已打倒幾位:…"），
     // 不看 sudahKalah —— 上一輪（走出大廳被重來）打倒的紀錄會留著，2026-12-06 因此跳過布魯諾、卡在鎖住的門
@@ -110,7 +123,7 @@ JS_OBJ = """async () => {
                     lawan: x.tim.map(m => ({dex: m.dex, lv: m.level}))}));
     let teks = tj.teks;
     try { teks = T.teksTujuan(g, tj); } catch (e) {}
-    return {teks, peta: tj.peta || g.peta.nama, x: tj.x ?? null, y: tj.y ?? null, npc: tj.npc || null,
+    return {teks, peta: tj.peta || g.peta.nama, x: tj.x ?? null, y: tj.y ?? null, npc: npcId,
             npcAda: n ? {nama: n.nama, x: n.x, y: n.y, petarung: !!n.petarung, lvMaks: lvTim(n.tim),
                          kalah: kalah(n), lawan: (n.tim || []).map(m => ({dex: m.dex, lv: m.level}))} : null,
             ligaTahap: +((/^liga_\\d+:(\\d+)/.exec(g.cerita?.nilai?.('liga.putaran') || '') || [])[1] || 0),
@@ -379,6 +392,12 @@ def clear_wild_battle(page, log, timeout: float = 45) -> bool:
 def approach_npc(page, log, npc_id: str | None, dismiss, pos0: tuple | None = None) -> bool:
     """走到 NPC 旁邊、面向牠、跟牠說話。沒有 idCerita 的 NPC 用座標 pos0 找。"""
     pos = page.evaluate(JS_NPC_POS, npc_id) if npc_id else (list(pos0) if pos0 else None)
+    # 剛接任務時劇情 NPC（例：牧場的火箭隊）要等遊戲同步才出現，2026-12-07 一到地圖就判定走不到
+    for _ in range(8):
+        if pos or not npc_id:
+            break
+        time.sleep(1)
+        pos = page.evaluate(JS_NPC_POS, npc_id)
     if not pos:
         return False
     nx, ny = pos
@@ -633,7 +652,8 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
         # 固定在任務地圖、收集進度寫進紀錄；收集夠了任務會換成「把道具交給 NPC」，再跑一次就會去交
         import train_plan
         f = train_plan.farm(page)
-        if f and (obj["teks"] == f["teks"] or f["nama"] in obj["teks"]):
+        if f and (obj["teks"] == f["teks"] or f["nama"] in obj["teks"]
+                  or (f.get("jenis") == "cerita" and obj["peta"] == f["peta"])):
             log(f"劇情：{obj['teks']}（{f['nama']} {f['ada']}/{f['jumlah']}）")
             if f["waktuOk"]:
                 train_plan.go_farm(page, log, set_auto, dismiss, screenshot, f)
@@ -756,6 +776,34 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
             # 直接把門後面的地圖當目的地（不然換了地圖會被當成走不到）
             if not rs.travel(page, log, dismiss, obj["titik"]["ke"]):
                 log(f"  走不進任務地點的門（{obj['titik']['ke']}）")
+                return "blocked"
+        elif obj["x"] is not None and any(abs(p["x"] - obj["x"]) + abs(p["y"] - obj["y"]) <= 1
+                                          for p in obj.get("pelatih") or []):
+            # 任務地點站著還沒打過的訓練家（例：「在蔚藍岔路打倒火箭隊」指向 rocket_0 站的那一格）：
+            # 跟他說話開打，不要走到他站的格子（2026-12-07 每次等 3 分鐘逾時）
+            p = min(obj["pelatih"], key=lambda p: abs(p["x"] - obj["x"]) + abs(p["y"] - obj["y"]))
+            # 開打前跟其他對手一樣：血不夠先回中心、沒人夠格先練等、派屬性最合適的
+            # （2026-12-07 連打 4 個火箭隊中間沒回復，第 4 個輸了）
+            plan = plan_fight(page, p["lawan"])
+            # 出戰的血夠還不行：對手有好幾隻時要換人接著打，全隊血量（合計）低於 70% 就先回中心
+            tim_hp = page.evaluate("""() => { const t = globalThis.__pwGame.tim.filter(Boolean);
+                return t.reduce((s, m) => s + Math.max(0, m.hp), 0) / Math.max(1, t.reduce((s, m) => s + (m.stat?.hp || 1), 0)); }""")
+            if tim_hp < 0.7:
+                log(f"  全隊血量剩 {tim_hp:.0%}，挑戰 {p['nama']} 前先回寶可夢中心")
+                plan["heal"] = True
+            if plan.get("heal") and heal_now(page, log, dismiss):
+                tries = max(0, tries - 1)
+                continue
+            if plan["train"]:
+                t = plan["train"]
+                log(f"  {p['nama']} 最高 Lv{p['lvMaks']}，沒有屬性合適又高 {LV_GAP} 級以上的寶可夢 → 先練 "
+                    f"{t['nama']} Lv{t['lv']}（要練到 Lv{p['lvMaks'] + LV_GAP}）")
+                go_train(page, log, set_auto, dismiss, screenshot, t["nama"])
+                return "train"
+            if plan["pick"] and switch_active(page, plan["pick"]["i"]):
+                log(f"  派 {plan['pick']['nama']} Lv{plan['pick']['lv']}（屬性評分 {plan['pick']['skor']}）")
+            log(f"  任務地點站著訓練家 {p['nama']}（最高 Lv{p['lvMaks']}），去挑戰")
+            if not approach_npc(page, log, p["id"], dismiss, (p["x"], p["y"])):
                 return "blocked"
         elif obj["x"] is not None:
             r = rs._walk_map(page, [(obj["x"], obj["y"])], None, dismiss)
