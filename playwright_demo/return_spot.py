@@ -26,6 +26,8 @@ if hasattr(sys.stdout, "reconfigure"):
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPOT_FILE = os.path.join(HERE, "train_spot.json")
 FAIL_COOLDOWN = 600      # 走不回去時，隔多久再試
+HEAL_TRIES = 4           # 去中心回復時，走不過去（出口被擋）最多試幾次
+HEAL_RETRY_SEC = 10
 MAP_TIMEOUT = 180        # 每張地圖最多走幾秒
 STUCK_STEPS = 15         # 連續幾步沒動就算卡住
 FAINT_GRACE = 5          # 看到有寶可夢倒下後等幾秒（且不在戰鬥中）才出發去中心
@@ -40,7 +42,11 @@ POT_ALLOWED = ["potion", "super_potion", "paralyze_heal", "antidote", "awakening
 JS_PLACE = """() => {
     const g = globalThis.__pwGame, p = g?.pemain;
     if (!g || !p || !g.peta) return null;
-    return {peta: g.peta.nama, ruang: g.peta.prop?.ruang || null, x: p.x, y: p.y,
+    // 有護士（layanan=rawat）的地圖也當成寶可夢中心：聯盟大廳 lobi_liga 的護士。四天王途中走出大廳
+    // （例如去交叉市的中心）挑戰會從第一位重來（sistem_liga.js 的 hangus），所以一定要在大廳回復
+    const nurse = (g.dunia?.peta?.[g.peta.nama]?.objek || []).some(o => o.type === 'npc'
+        && (o.properties || []).some(q => q.name === 'layanan' && q.value === 'rawat'));
+    return {peta: g.peta.nama, ruang: nurse ? 'pokecenter' : g.peta.prop?.ruang || null, x: p.x, y: p.y,
             auto: !!g.auto?.aktif, titik: g.auto?.aktif ? g.auto.titik || null : null,
             liar: (g.peta.pokemonLiar || []).length, judul: g.judulPeta?.(g.peta.nama) || g.peta.nama,
             gerak: !!p.bergerak, sibuk: !!g.sibuk || !!g.dialog?.terbuka || !!g.jeda,  // 對話框開著角色不能動
@@ -57,9 +63,15 @@ JS_ROUTE = """([from, to, banned]) => {
     const g = globalThis.__pwGame, P = g.dunia?.peta || {};
     const prop = (o, k) => (o.properties || []).find(q => q.name === k)?.value;
     const bad = new Set(banned || []);
+    // 劇情關卡（遊戲 data/gerbang.js，例：蔚藍市往西要先拿「jalan_barat」、河道往岔路要劇情「r2.lorong」）：
+    // 關著的出口不走。2026-12-07 練等地選到這些出口後面的地圖，每次都走到出口被擋回來
+    const G = globalThis.__pwGerbang;
+    const shut = (m, n) => { try { return !!G && G.GERBANG.some(x => x.peta === m && x.ke === n && G.gerbangTutup(g, x)); }
+                             catch (e) { return false; } };
     const exits = m => (P[m]?.objek || []).filter(o => (o.type === 'pintu' || o.type === 'keluar') && P[prop(o, 'ke_map')]);
-    // to = '@pc'：最近的寶可夢中心；'@mart'：最近的友好商店
-    const goal = m => to === '@pc' ? P[m]?.prop?.ruang === 'pokecenter'
+    // to = '@pc'：最近的寶可夢中心（或有護士的地圖，例：聯盟大廳）；'@mart'：最近的友好商店
+    const nurse = m => (P[m]?.objek || []).some(o => o.type === 'npc' && prop(o, 'layanan') === 'rawat');
+    const goal = m => to === '@pc' ? (P[m]?.prop?.ruang === 'pokecenter' || nurse(m))
         : to === '@mart' ? P[m]?.prop?.ruang === 'pokemart' : m === to;
     const prev = new Map([[from, null]]), q = [from];
     let end = null;
@@ -68,7 +80,7 @@ JS_ROUTE = """([from, to, banned]) => {
         if (goal(m)) { end = m; break; }
         for (const o of exits(m)) {
             const n = prop(o, 'ke_map');
-            if (prev.has(n) || bad.has(m + '>' + n)) continue;
+            if (prev.has(n) || bad.has(m + '>' + n) || shut(m, n)) continue;
             prev.set(n, m); q.push(n);
         }
     }
@@ -94,10 +106,9 @@ JS_NEXT = """([tx, ty]) => { const g = globalThis.__pwGame;
 
 JS_HEAL = """() => {
     const g = globalThis.__pwGame;
-    if (g.peta?.prop?.ruang !== 'pokecenter') return 'not-pc';
     const npcs = g.peta?.npc || g.npc || [];
     const nurse = (Array.isArray(npcs) ? npcs : Object.values(npcs)).find(n => n?.layanan === 'rawat');
-    if (!nurse) return 'no-nurse';
+    if (!nurse) return g.peta?.prop?.ruang !== 'pokecenter' ? 'not-pc' : 'no-nurse';
     g.kunjungiPokecenter(nurse);   // 等同跟護士講話
     return 'ok';
 }"""
@@ -403,7 +414,8 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
     s = _state(page)
     spot = load_spot()
     # 目前的 Auto 位置是練功地（有野生寶可夢的地圖）才更新；世界王傳回城市時不要把城市記成練功地
-    if s["titik"] and s["titik"].get("peta") == s["peta"] and s["ruang"] != "pokecenter" and s["liar"] > 0:
+    # 已經有記住的練功地就不改（使用者換練功地時監測的 observe 會記）：半路被迫開過 Auto 的地方不是練功地
+    if not spot and s["titik"] and s["titik"].get("peta") == s["peta"] and s["ruang"] != "pokecenter" and s["liar"] > 0:
         spot = {**(spot or {}), "peta": s["peta"], "x": s["titik"]["x"], "y": s["titik"]["y"],
                 "judul": s["judul"], "t": time.strftime("%Y-%m-%d %H:%M:%S")}
         save_spot(spot)
@@ -419,11 +431,23 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
     t0 = time.time()
     while time.time() - t0 < BATTLE_WAIT and (_state(page) or {}).get("tarung"):
         time.sleep(1)
-    if s["ruang"] != "pokecenter" and not travel(page, log, dismiss, "@pc"):
-        log("  走不到寶可夢中心，就地開回 Auto")
-        restore_lead(page, log, dismiss)
-        set_auto(page, True)
-        return False
+    # 出口被擋住（別的玩家、野生寶可夢站在路口）多半是暫時的：隔幾秒重試。
+    # 真的走不到也不要就地開 Auto —— 2026-12-04 在華藍洞窟 1F 半路開 Auto，巨蔓藤只剩 HP 205
+    # 就被打倒、Auto 再把噴火龍換上去也倒了，練功地紀錄還被改成半路那張地圖。
+    # Auto 關著停在原地；監測的「掛機閒置 10 分鐘」會用 train_plan 回復後再去練等地
+    if s["ruang"] != "pokecenter":
+        ok = False
+        for i in range(HEAL_TRIES):
+            if i:
+                log(f"  {HEAL_RETRY_SEC} 秒後再試一次（第 {i + 1}/{HEAL_TRIES} 次）")
+                time.sleep(HEAL_RETRY_SEC)
+                dismiss(page)
+            if travel(page, log, dismiss, "@pc"):
+                ok = True
+                break
+        if not ok:
+            log("  走不到寶可夢中心：Auto 先關著，不在半路練等（掛機閒置 10 分鐘後會自動再處理）")
+            return False
     r = page.evaluate(JS_HEAL)
     time.sleep(1)
     dismiss(page)
@@ -442,10 +466,15 @@ BALL_BUY_N = 10          # 每次買 10 個（精靈球買 10 顆送 1 顆紀念
 BALL_TARGET = 35         # 買到精靈球至少這麼多顆
 MONEY_KEEP = 10000       # 買完至少留這麼多錢
 # 購物清單：(道具, 少於幾個要買, 最少買到幾個)。都是每次 BALL_BUY_N 個
-SHOP_LIST = [("poke_ball", 6, BALL_TARGET), ("paralyze_heal", 3, 10), ("antidote", 3, 10)]
+# 超級球／高級球是抓閃光用的（BALL_ORDER 先丟高級球、再丟超級球）：
+#   超級球每家友好商店都有賣，少於 3 顆就專程去買
+#   高級球只有部分商店賣（交叉市、玉虹市、聯盟大廳…），門檻 0 = 不專程跑，去商店時那家有賣就順便補
+SHOP_LIST = [("poke_ball", 6, BALL_TARGET), ("paralyze_heal", 3, 10), ("antidote", 3, 10),
+             ("great_ball", 3, 20), ("ultra_ball", 0, 0)]
 # 依現有金錢決定要買到幾個（錢多就多買，少跑幾趟）：(預算佔目前金錢的比例, 最多買到幾個)
 # 解毒藥：中毒在走路時也會扣血，沒藥解的話常常還沒走到寶可夢中心就倒下
-SHOP_BUDGET = {"poke_ball": (0.10, 200), "paralyze_heal": (0.03, 50), "antidote": (0.02, 50)}
+SHOP_BUDGET = {"poke_ball": (0.10, 200), "paralyze_heal": (0.03, 50), "antidote": (0.02, 50),
+               "great_ball": (0.04, 30), "ultra_ball": (0.10, 50)}
 
 
 def shop_target(item: str, min_target: int, uang: int, harga: int) -> int:
@@ -606,7 +635,9 @@ JS_EVO_CAND = """() => {
     const g = globalThis.__pwGame, D = g.data;
     return g.tim.map((m, i) => ({m, i})).filter(({m}) => m.hp > 0 && m.baruNaik && m.pegang !== 'everstone'
         && (D.spesies(m.dex)?.evolusi || []).some(e => (e.cara === 'level' && m.level >= e.level)
-            || (e.cara === 'syarat' && e.jurus && m.jurus.includes(e.jurus))))
+            || (e.cara === 'syarat' && e.jurus && m.jurus.includes(e.jurus))
+            // 交換進化：這個遊戲改成升級時進化（沒指定道具 → Lv40，例：勇基拉→胡地；有指定道具 → 拿著那個道具）
+            || (e.cara === 'tukar' && (e.item ? m.pegang === e.item : m.level >= 40))))
         .map(({m, i}) => ({i, nama: m.nama, lv: m.level}));
 }"""
 

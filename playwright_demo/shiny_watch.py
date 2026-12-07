@@ -22,6 +22,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -44,9 +45,11 @@ PID_FILE = os.path.join(HERE, "shiny_watch.pid")
 SHOT_DIR = os.path.join(HERE, "shiny_shots")
 CDP_URL = "http://127.0.0.1:9222"
 
-# 主迴圈 main.js 中 `a.perbarui(i,t)` 的位置（a = 遊戲物件）；遊戲更新後位置可能改變，會自動重新搜尋
+# 在 main.js 主迴圈下條件中斷點抓遊戲物件；遊戲更新後位置、變數名稱都會變，每次自動重新搜尋
 MAIN_JS_RE = r"pokewonder\.online/src/main\.js"
-MAIN_JS_NEEDLE = "a.perbarui(i,t)"
+# 主迴圈每幀呼叫「遊戲物件.perbarui(dt, 時間)」；變數名稱每次改版都會變（2026-12-05 從 a.perbarui(i,t) 變成 t.perbarui(i,a)），
+# 所以用規則比對：兩個參數的 perbarui（D.pad.perbarui(i) 只有一個參數，不會比對到），抓到的變數就是遊戲物件
+MAIN_JS_NEEDLE = re.compile(r"(?<![\w.])([A-Za-z_$][\w$]*)\.perbarui\([A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\)")
 
 BALL_ORDER = ["ultra", "great", "poke", "premier"]  # 不含 master：大師球太珍貴，不自動使用
 MAX_THROWS = 20          # 每隻閃光最多丟幾顆
@@ -58,6 +61,9 @@ DEX_MAX_THROWS = 5
 MODES = {
     "shiny": {"label": "閃光", "balls": BALL_ORDER, "throws": MAX_THROWS, "shots": True},
     "dex": {"label": "圖鑑未有", "balls": DEX_BALL_ORDER, "throws": DEX_MAX_THROWS, "shots": False},
+    # 劇情要抓的寶可夢（例：蔚藍河道暴走的驚角鹿，野生物件帶 questW2）：被打倒會跑掉、幾秒後重新出現，
+    # 一定要抓到劇情才會往下。和圖鑑一樣先放麻痺粉＋削血，球用好的
+    "quest": {"label": "劇情", "balls": BALL_ORDER, "throws": MAX_THROWS, "shots": True},
 }
 # 圖鑑捕捉的安全條件與事前準備（閃光不適用：閃光不冒險，直接丟）
 DEX_MIN_HP = 0.6         # 出戰寶可夢 HP 低於這個比例、或隊伍有寶可夢倒下時不抓（讓 Auto 先打、回血）
@@ -79,31 +85,48 @@ def log(msg: str) -> None:
 
 # ── 取得遊戲物件 ───────────────────────────────────────────────────────────────
 
-def _find_needle_column(page) -> int:
-    """下載目前的 main.js，找 `a.perbarui(i,t)` 的欄位（遊戲更新後會變）。"""
+def _find_needle_column(page):
+    """下載目前的 main.js，找主迴圈 `遊戲.perbarui(dt,時間)` 的位置與遊戲物件的變數名稱（遊戲更新後會變）。"""
     src = page.evaluate("async () => (await fetch('/src/main.js', {cache: 'force-cache'})).text()")
-    idx = src.find(MAIN_JS_NEEDLE)
-    if idx < 0:
+    m = MAIN_JS_NEEDLE.search(src)
+    if not m:
         raise RuntimeError("main.js 找不到主迴圈呼叫，遊戲可能改版了")
+    idx = m.start()
     line_start = src.rfind("\n", 0, idx) + 1
-    return src.count("\n", 0, idx), idx - line_start
+    return src.count("\n", 0, idx), idx - line_start, m.group(1)
+
+
+def _preload(page) -> None:
+    """尋路要用的遊戲模組先載入到頁面全域（return_spot.JS_ROUTE 是同步函式，不能 import）。"""
+    try:
+        page.evaluate("""async () => { if (!globalThis.__pwGerbang)
+            globalThis.__pwGerbang = await import('/src/data/gerbang.js'); }""")
+    except Exception:  # noqa: BLE001  載入失敗就照舊尋路（不排除關卡）
+        pass
 
 
 def grab_game(ctx, page) -> bool:
+    ok = _grab_game(ctx, page)
+    if ok:
+        _preload(page)
+    return ok
+
+
+def _grab_game(ctx, page) -> bool:
     # 斷線退回登入畫面、重新登入時，遊戲會換一個新物件，舊的沒有連線（jaringan 不存在或為 mati），要重抓。
     # 不能用 waktuGame 有沒有在動來判斷：丟球動畫時遊戲時間會暫停，會誤判。
     # 重抓時直接覆蓋、不先刪除：其他監測程式（wb_watch）可能正在用這個物件。
     if page.evaluate("""() => { const g = globalThis.__pwGame;
         return !!g && !!g.jaringan && g.jaringan.status !== 'mati'; }"""):
         return True
-    line, col = _find_needle_column(page)
+    line, col, var = _find_needle_column(page)
     cdp = ctx.new_cdp_session(page)
     try:
         page.evaluate("() => { globalThis.__pwGrabbed = false; }")
         cdp.send("Debugger.enable")
         bp = cdp.send("Debugger.setBreakpointByUrl", {
             "urlRegex": MAIN_JS_RE, "lineNumber": line, "columnNumber": col,
-            "condition": "(globalThis.__pwGame = a, globalThis.__pwGrabbed = true, false)",
+            "condition": f"(globalThis.__pwGame = {var}, globalThis.__pwGrabbed = true, false)",
         })
         ok = False
         for _ in range(40):
@@ -243,9 +266,10 @@ JS_READY = """() => {
 # B 和 V 都會被忽略。一般對話用遊戲自己的 interaksi()（等同按 Enter）往下；選擇題對話則取消。
 JS_DISMISS = """() => {
     const g = globalThis.__pwGame, d = g?.dialog;
-    // 沒有對話框、但開著擋住行動的展示畫面（例：打贏道館後的「取得徽章」畫面 LayarLencana）→ 關掉
+    // 沒有對話框、但開著擋住行動的展示畫面（例：打贏道館後的「取得徽章」畫面 LayarLencana；
+    // 全服公告 GvG 冠軍頒獎台 LayarPodiumGvg —— 2026-12-06 在聯盟裡跳出來，角色走不動、劇情卡住）→ 關掉
     const L = g?.layarAktif;
-    if (!d?.terbuka && L && /Lencana|Hasil|Kabar|Evolusi|Hadiah/.test(L.constructor?.name || '')) {
+    if (!d?.terbuka && L && /Lencana|Hasil|Kabar|Evolusi|Hadiah|Podium/.test(L.constructor?.name || '')) {
         try { if (typeof L.tutup === 'function') L.tutup(g); else L.kembali?.(g); } catch (e) { return false; }
         return true;
     }
@@ -255,7 +279,7 @@ JS_DISMISS = """() => {
     if (g.lupaJurus?.mon) {
         const {mon: m, id} = g.lupaJurus, D = g.data;
         // 最優解：5 種組合（忘掉 4 招其中一招、或不學）各算「整組 4 招」的分數，選最高的。
-        //   進化要的招式 5000（絕對保留）、回復招式 1000、捕捉用的 100% 狀態招式（毒粉／麻痺粉／催眠粉）60、其他狀態 5；
+        //   進化要的招式 5000（絕對保留）、回復招式 1000、捕捉用的狀態招式（毒粉／麻痺粉／催眠粉）1000、其他狀態 5；
         //   攻擊招式＝威力×係數×本系×命中（和 Auto 的評分一樣），吸取類 ×1.3；同屬性只有最強的那招算滿分，其他 ×0.4
         const evoJurus = new Set((D.spesies(m.dex)?.evolusi || []).filter(e => e.jurus).map(e => e.jurus));
         const nilai = jid => {
@@ -265,8 +289,10 @@ JS_DISMISS = """() => {
             const ef = j.efek || [];
             if (ef.some(e => e.jenis === 'pulih' || e.jenis === 'istirahat')) return {v: 1000};
             if (!j.power || j.kat === 'status') {
+                // 捕捉用的狀態招式（麻痺粉／毒粉／催眠粉…）跟回復招式一樣絕對保留，不看命中率（使用者定的：
+                // 攻擊招式不用 4 招都是，留一招讓目標麻痺／中毒，抓寶可夢比較好抓）
                 const tangkap = ef.some(e => e.jenis === 'status' && ['psn', 'tox', 'par', 'slp'].includes(e.status) && (e.peluang ?? 100) >= 100);
-                return {v: tangkap && (j.akurasi || 100) >= 75 ? 60 : 5};
+                return {v: tangkap ? 1000 : 5};
             }
             let v = j.power * (j.pengali ?? 1) * (m.tipe.includes(j.tipe) ? 1.5 : 1) * Math.min(1, (j.akurasi || 100) / 100);
             if (ef.some(e => e.jenis === 'serap')) v *= 1.3;
@@ -334,6 +360,14 @@ JS_TARGET_STATE = """() => {
 
 def auto_on(page) -> bool:
     return page.evaluate("() => !!globalThis.__pwGame?.auto?.aktif")
+
+
+# 開著的展示畫面（JS_DISMISS 會關的那幾種，沒有對話框時）：回傳類別名稱
+JS_SHOW_SCREEN = """() => { const g = globalThis.__pwGame, L = g?.layarAktif;
+    if (g?.dialog?.terbuka || !L) return null;
+    const n = L.constructor?.name || '';
+    // 進化畫面不關（動畫還沒播完會中斷進化）
+    return /Lencana|Hasil|Kabar|Hadiah|Podium/.test(n) ? n : null; }"""
 
 
 def dismiss_dialogs(page, max_steps: int = 15) -> int:
@@ -453,9 +487,17 @@ SCRIPT_LOCK = os.path.join(HERE, "script.lock")
 
 class script_lock:
     """劇情（story_step --go）、練等規劃（train_plan --go）、return_spot --go/--heal/--shop 執行期間上鎖：
-    監測只抓閃光、處理學新招，不跑回中心／買東西／重算練等地／自動開 Auto，避免兩個程式搶著操作。"""
+    監測只抓閃光、處理學新招，不跑回中心／買東西／重算練等地／自動開 Auto，避免兩個程式搶著操作。
+    拿鎖前先等別的程式（監測正在回中心、買東西…）放掉鎖，最多 wait 秒：以前直接蓋掉鎖檔，
+    2026-12-04 監測回中心走到一半時另一個腳本開始走路，兩邊搶著操作，在交叉市卡了 6 分鐘。"""
+
+    def __init__(self, wait: float = 600):
+        self.wait = wait
 
     def __enter__(self):
+        t0 = time.time()
+        while script_busy() and time.time() - t0 < self.wait:
+            time.sleep(2)
         try:
             with open(SCRIPT_LOCK, "w", encoding="utf-8") as f:
                 f.write(str(os.getpid()))
@@ -670,19 +712,28 @@ JS_PREP_STATE = """() => {
             lain: !!g.liarBersama?.terkunci?.(n), est};
 }"""
 
-# 對目標放毒粉（招式 77）：用遊戲的出招指令（等同按那一格的技能鍵）。指令會讓出戰寶可夢
-# 先攻擊玩家鎖定的目標（pilihanSerang → serang），走到射程內再放招
+# 對目標放狀態招式：用遊戲的出招指令（等同按那一格的技能鍵）。指令會讓出戰寶可夢
+# 先攻擊玩家鎖定的目標（pilihanSerang → serang），走到射程內再放招。
+# 依序用出戰寶可夢會的：麻痺粉（不扣血，不會把目標毒倒）→ 毒粉 → 催眠粉 → 催眠術 → 唱歌；目標免疫的跳過
+# （和遊戲 Auto 的判斷一樣：電系不會麻痺、毒／鋼系不會中毒）
+STATUS_MOVES = {78: "麻痺粉", 77: "毒粉", 79: "催眠粉", 95: "催眠術", 47: "唱歌"}
 JS_POISON = """() => {
     const g = globalThis.__pwGame, n = globalThis.__pwTarget, T = g.tarung;
     if (!n) return 'no-target';
     if (g.sasaran?.liar !== n) g.sasaran.kunci(g, n);
     const p = T.kita || g.pendamping;
     if (!p) return 'no-companion';
-    const s = (T.statusJurus(p) || []).find(x => x.id === 77);
-    if (!s) return 'no-move';
+    const tipe = n.mon?.tipe || [];
+    const urut = [78, 77, 79, 95, 47];
+    const imun = {78: ['electric'], 77: ['poison', 'steel'], 79: [], 95: [], 47: []};
+    const punya = (T.statusJurus(p) || []).filter(x => urut.includes(x.id));
+    if (!punya.length) return 'no-move';
+    const s = urut.map(id => punya.find(x => x.id === id))
+        .find(x => x && !imun[x.id].some(t => tipe.includes(t)));
+    if (!s) return 'imun';
     if (!s.siap) return 'not-ready';
     const r = T.perintah(s.slot);
-    return r?.ok ? 'ok' : 'fail:' + (r?.pesan || '');
+    return r?.ok ? 'ok:' + s.id : 'fail:' + (r?.pesan || '');
 }"""
 
 # 讓出戰寶可夢開始攻擊鎖定的目標（不會中毒的目標用；之後是自動的普通攻擊）
@@ -709,15 +760,17 @@ def prepare_dex(page, target: dict, lead_lv: int) -> str | None:
         return "牠已離開或被打倒"
     if st.get("lain"):
         return "別的玩家正在打牠，放棄"
-    # 1. 中毒（毒／鋼屬性不會中毒；毒粉命中 75%，最多放 2 次）。指令下了之後出戰寶可夢會走過去放
-    if not st["imun"] and not st["status"]:
-        r = None
+    # 1. 麻痺／中毒／睡著（捕捉率提高；這些粉命中 75%，最多放 2 次）。指令下了之後出戰寶可夢會走過去放
+    r = None
+    if not st["status"]:
         for _ in range(2):
             t1 = time.time()
             r = page.evaluate(JS_POISON)
             while time.time() - t1 < 6 and r == "not-ready":
                 time.sleep(0.3)
                 r = page.evaluate(JS_POISON)
+            if r in ("no-move", "imun"):
+                break
             # 等招式放出去（排隊中的招式清掉）或中毒
             t1 = time.time()
             while time.time() - t1 < 10:
@@ -729,12 +782,16 @@ def prepare_dex(page, target: dict, lead_lv: int) -> str | None:
             st = page.evaluate(JS_PREP_STATE)
             if st.get("gone") or st["status"]:
                 break
-        log(f"  毒粉：{'中毒了' if st.get('status') in ('psn', 'tox') else '沒中（' + str(r) + '）'}")
-    else:
-        if st["imun"]:
-            log("  牠不會中毒，跳過毒粉")
-        if weaken:
-            page.evaluate(JS_ENGAGE)
+        jurus = STATUS_MOVES.get(int(r.split(":")[1]), "狀態招式") if str(r).startswith("ok:") else "狀態招式"
+        if r == "no-move":
+            log("  出戰寶可夢沒有麻痺粉／毒粉／催眠粉／催眠術，跳過")
+        elif r == "imun":
+            log("  牠對出戰寶可夢的狀態招式免疫，跳過")
+        else:
+            got = {"par": "麻痺了", "psn": "中毒了", "tox": "中毒了", "slp": "睡著了"}.get(st.get("status"))
+            log(f"  {jurus}：{got or '沒中（' + str(r) + '）'}")
+    if weaken and not st.get("status") and not st.get("gone"):
+        page.evaluate(JS_ENGAGE)     # 沒放成功狀態招式：直接讓出戰寶可夢開始打
     # 2. 等級差 10～19：普通攻擊打到一半血；下一下可能打倒時就停
     if weaken and not st.get("gone"):
         t1 = time.time()
@@ -769,7 +826,7 @@ def handle_target(page, target: dict, dry_run: bool, kind: str = "shiny", lead_l
         if was_auto:
             log("  已關閉 Auto" if set_auto(page, False) else "  ⚠ 無法關閉 Auto，仍嘗試丟球")
         why = None
-        if kind == "dex" and lead_lv and not dry_run:
+        if kind in ("dex", "quest") and lead_lv and not dry_run:
             # 圖鑑目標：先讓牠中毒、必要時打到一半血（見 prepare_dex），再叫回丟球
             why = prepare_dex(page, target, lead_lv)
         else:
@@ -884,14 +941,72 @@ def maybe_idle_train(page) -> None:
     if time.time() - _idle["since"] < IDLE_TRAIN:
         return
     _idle.update(key=None, since=0.0)
+    if _farm["aktif"]:  # 支線任務收集中：回任務地圖，不去別的練等地
+        log(f"掛機閒置超過 {IDLE_TRAIN // 60} 分鐘，回支線任務地圖")
+        f = train_plan.farm(page)
+        if f:
+            with script_lock():
+                train_plan.go_farm(page, log, set_auto, dismiss_dialogs, screenshot, f)
+            return
     rows = train_plan.rank(page)
     if not rows:
         log("掛機閒置超過 10 分鐘，但找不到練等地，開 Auto 就地練")
         set_auto(page, True)
         return
     log(f"掛機閒置超過 {IDLE_TRAIN // 60} 分鐘（Auto 關著、沒移動），去練等")
+    # 第 1 名走不到就換下一張地圖（最多 3 張）；都走不到、隊伍沒倒下、這裡有野生寶可夢 → 就地開 Auto。
+    # 2026-12-05 18:40～20:46 華藍洞窟 1F 往 B1F 的出口一直走不過去，只試第 1 名，每 10 分鐘失敗一次、空等 2 小時。
+    # 就地練的話，每 30 分鐘重算（maybe_replan）會再試著換回最佳練等地
     with script_lock():
-        train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, rows[0])
+        tried = []
+        for plan in rows:
+            if plan["peta"] in tried:
+                continue
+            tried.append(plan["peta"])
+            if train_plan.go(page, log, set_auto, dismiss_dialogs, screenshot, plan):
+                return
+            if len(tried) >= 3:
+                break
+        st = return_spot._state(page) or {}
+        if st.get("liar") and not st.get("pingsan") and st.get("ruang") != "pokecenter":
+            return_spot.restore_lead(page, log, dismiss_dialogs)
+            log(f"  前 {len(tried)} 名練等地都走不到，就地在 {st.get('judul')} 開 Auto（30 分鐘重算時再試著換過去）")
+            set_auto(page, True)
+
+
+FARM_CHECK = 60           # 每隔多久檢查一次「收集掉落物」的支線任務（秒）
+_farm = {"at": 0.0, "aktif": False, "ada": None, "gagal": 0.0}
+
+
+def maybe_quest_farm(page) -> bool:
+    """支線任務要在某張地圖打野生寶可夢收集掉落物（例：晚上在蔚藍河道打貓頭夜鷹收集 3 個銳利鳥嘴）：
+    時段對的時候把練等地固定在任務地圖，回傳 True（這段期間不重算練等地，否則會被換去評分更高的地方，
+    2026-12-07 09:12、09:27 兩次把角色從任務地圖帶走）。時段不對（白天）或收集完就照常練等。"""
+    if time.time() < _farm["at"]:
+        return _farm["aktif"]
+    _farm["at"] = time.time() + FARM_CHECK
+    f = train_plan.farm(page)
+    was = _farm["aktif"]
+    _farm["aktif"] = bool(f and f["waktuOk"] and time.time() >= _farm["gagal"])
+    if f and _farm["ada"] is not None and f["ada"] != _farm["ada"]:
+        log(f"支線任務：{f['nama']} {f['ada']}/{f['jumlah']}")
+    if was and not _farm["aktif"]:
+        _plan_at[0] = 0  # 馬上重算，回最佳練等地
+        if not f:
+            log("支線任務：收集夠了（或任務結束），回最佳練等地；用 /poke-story 把道具交給 NPC")
+        elif not f["waktuOk"]:
+            log(f"支線任務：現在是{'白天' if f['fase'] == 'siang' else '晚上'}，目標不會出現，先回最佳練等地")
+    _farm["ada"] = f["ada"] if f else None
+    if not _farm["aktif"]:
+        return False
+    spot = return_spot.load_spot() or {}
+    if spot.get("peta") != f["peta"]:
+        with script_lock():
+            ok = train_plan.go_farm(page, log, set_auto, dismiss_dialogs, screenshot, f)
+        if not ok:
+            _farm.update(aktif=False, gagal=time.time() + 1800)  # 走不到：30 分鐘內照常練等，之後再試
+            _plan_at[0] = 0
+    return _farm["aktif"]
 
 
 def maybe_replan(page) -> None:
@@ -969,6 +1084,12 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                 if page.evaluate("() => !!globalThis.__pwGame?.lupaJurus?.mon"):
                     handle_learn(page)
                     continue
+                # 擋住畫面的展示畫面（結算、徽章、公告…；不是對話框）：關掉。2026-12-07 世界王結算在世界王監測
+                # 放棄等待（11:02）之後才跳出來，一直開到 12:04 才發現；查詢腳本還因此誤判成「伺服器排隊」
+                name = page.evaluate(JS_SHOW_SCREEN)
+                if name:
+                    page.evaluate(JS_DISMISS)
+                    log(f"關掉擋住畫面的 {name}")
                 if time.time() - pot_checked > 300:  # 每 5 分鐘確認一次 Auto 只用便宜的藥
                     pot_checked = time.time()
                     return_spot.ensure_pot_limit(page, log)
@@ -983,8 +1104,10 @@ def run(dry_run: bool, any_target: bool, dex: bool = True, back: bool = True) ->
                     if not ok:
                         spot_watch.failed()
                     continue
+                # 支線任務要收集掉落物：時段對的時候練等地固定在任務地圖（不重算）
+                farming = back and not busy and not dry_run and not scan["wb"] and maybe_quest_farm(page)
                 # 定期重算最佳練等地（只在 Auto 開著、不在世界王、隊伍沒倒下時）
-                if back and not busy and not dry_run and scan["auto"] and not scan["wb"]:
+                if back and not busy and not dry_run and scan["auto"] and not scan["wb"] and not farming:
                     maybe_replan(page)
                 # 後排隊員（拿學習裝置的）等級到了：換上場進化，再換回來（每 5 分鐘檢查）
                 if back and not busy and not dry_run and scan["auto"] and not scan["wb"] and time.time() >= _evo_at[0]:

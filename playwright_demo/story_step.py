@@ -1,5 +1,5 @@
 """照遊戲的任務指示（畫面右上角的旗子）推進劇情：走到目標、跟 NPC 說話、打訓練家／道館。
-遇到的訓練家寶可夢等級跟主力寶可夢太接近（差不到 10 級）時，不硬打，改去練等（train_plan）。
+遇到的訓練家寶可夢等級跟主力寶可夢太接近（差不到 LV_GAP 級）時，不硬打，改去練等（train_plan）。
 
 用法：
     python story_step.py            # 只看目前的任務、對手等級、要不要先練等（不動任何東西）
@@ -14,7 +14,7 @@
 - 對戰時不能用 Auto（訓練家戰），用技能鍵 1–4 出招、5–8 換寶可夢（和 wb_watch 一樣）
 
 結束狀態（印在最後一行 JSON 的 hasil）：
-- train：對手太強，已去練等（主力寶可夢比對手最高等級高不到 10 級）
+- train：對手太強，已去練等（主力寶可夢比對手最高等級高不到 LV_GAP 級）
 - blocked：走不到（例如要坐船、要特殊道具）
 - stuck：同一個任務做了幾次都沒有進展
 - kalah：對戰輸了
@@ -31,7 +31,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import return_spot as rs
 
-LV_GAP = 10              # 主力寶可夢要比對手最高等級高這麼多級才去打
+LV_GAP = 5               # 主力寶可夢要比對手最高等級高這麼多級才去打（使用者定的；2026-12-07 從 10 改成 5）
 HP_MIN_FIGHT = 0.5       # 派去打訓練家的寶可夢 HP 至少要這個比例；不夠就先回寶可夢中心
 BLOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "story_block.json")
 
@@ -52,6 +52,7 @@ STEP_TRIES = 3           # 同一個任務最多試幾次
 BATTLE_TIMEOUT = 600     # 一場對戰最多幾秒
 SKILL_INTERVAL = 1.2
 HEAL_AT = 0.35           # 出戰寶可夢 HP 低於這個比例就用回復招式（月光等）
+LIGA_FULL = 0.9          # 四天王／冠軍：隊伍有誰 HP 低於這個比例就先回聯盟大廳補滿
 
 # 目前任務＋對手等級
 JS_OBJ = """async () => {
@@ -69,6 +70,16 @@ JS_OBJ = """async () => {
             const ke = pintu && prop(pintu, 'ke_map');
             const semua = Array.isArray(G.GYM) ? G.GYM : Object.values(G.GYM || {});
             a = ke ? semua.find(x => x?.peta === ke || (x?.anggota || []).some(m => m.peta === ke)) || null : null;
+            // 目標格直接是道館館主（例：「到蔚藍道館挑戰阿速」指向 gym_lazuardi 的 (5,4)，館主 NPC 有 gym 屬性），
+            // 或任務地圖本身就是道館。2026-12-07 沒認出來，一直想走到館主站的那一格，每步等 3 分鐘逾時
+            if (!a) {
+                const kepala = (P?.objek || []).find(o => o.type === 'npc' && prop(o, 'gym')
+                    && Math.floor(o.x / 16) === tj.x && Math.floor(o.y / 16) === tj.y);
+                const id = kepala && prop(kepala, 'gym');
+                a = (id && (G.gymId?.(id) || semua.find(x => x?.id === id)))
+                    || semua.find(x => x?.peta === (tj.peta || g.peta.nama)) || null;
+            }
+            if (a && G.sudahMenang?.(g.cerita?.keadaanLencana, a.id)) a = null;
         }
         if (a) {
             const tims = a.anggota ? a.anggota.flatMap(m => m.tim || []) : (a.tim || []);
@@ -81,15 +92,28 @@ JS_OBJ = """async () => {
     try { titik = T.titikTujuan(g); } catch (e) {}
     const n = tj.npc ? (g.npc || []).find(x => x.idCerita === tj.npc) : null;
     const lvTim = t => Math.max(0, ...(t || []).map(m => m.level || (Array.isArray(m) ? m[1] : 0) || 0));
+    // 打過了沒：四天王／冠軍看聯盟這一輪的進度（cerita 的 'liga.putaran' = "liga_1:已打倒幾位:…"），
+    // 不看 sudahKalah —— 上一輪（走出大廳被重來）打倒的紀錄會留著，2026-12-06 因此跳過布魯諾、卡在鎖住的門
+    let GM = null;
+    try { GM = await import('/src/data/gym.js'); } catch (e) {}
+    const kalah = x => {
+        const m = x?.idCerita && GM?.anggotaLiga?.(x.idCerita);
+        if (!m) return !!g.sudahKalah?.(x);
+        const gy = GM.gymId?.(m.liga);
+        if (gy && g.cerita?.keadaanLencana?.juara?.[gy.wilayah]) return true;
+        const pt = /^(liga_\\d+):(\\d+)/.exec(g.cerita?.nilai?.('liga.putaran') || '');
+        return !!pt && pt[1] === m.liga && +pt[2] > m.urut;
+    };
     // 目前地圖上還沒打過的訓練家（走路時可能被搭話開打）
-    const pelatih = (g.npc || []).filter(x => x.petarung && x.tim?.length && !g.sudahKalah?.(x))
+    const pelatih = (g.npc || []).filter(x => x.petarung && x.tim?.length && !kalah(x))
         .map(x => ({id: x.idCerita || null, nama: x.nama, x: x.x, y: x.y, lvMaks: lvTim(x.tim),
                     lawan: x.tim.map(m => ({dex: m.dex, lv: m.level}))}));
     let teks = tj.teks;
     try { teks = T.teksTujuan(g, tj); } catch (e) {}
     return {teks, peta: tj.peta || g.peta.nama, x: tj.x ?? null, y: tj.y ?? null, npc: tj.npc || null,
             npcAda: n ? {nama: n.nama, x: n.x, y: n.y, petarung: !!n.petarung, lvMaks: lvTim(n.tim),
-                         kalah: !!g.sudahKalah?.(n), lawan: (n.tim || []).map(m => ({dex: m.dex, lv: m.level}))} : null,
+                         kalah: kalah(n), lawan: (n.tim || []).map(m => ({dex: m.dex, lv: m.level}))} : null,
+            ligaTahap: +((/^liga_\\d+:(\\d+)/.exec(g.cerita?.nilai?.('liga.putaran') || '') || [])[1] || 0),
             gym, titik, here: g.peta.nama, judul: g.judulPeta?.(tj.peta || g.peta.nama),
             pelatih, lvUtama: Math.max(0, ...g.tim.map(m => m.level)),
             utama: (g.tim.reduce((a, m) => (!a || m.level > a.level ? m : a), null) || {}).nama};
@@ -110,7 +134,28 @@ JS_TALK = """() => {
     return true;
 }"""
 
-JS_INTERACT = "() => { const g = globalThis.__pwGame; g.interaksi(); return !!(g.dialog?.terbuka || g.tanding || g.layarAktif); }"
+# 交出寶可夢的畫面（例：「把驚角鹿帶到蔚藍市交給阿速」，對話後開 PC 畫面的交出模式，layarPc.serah）：
+# 只選遊戲允許交的（alasanPilih 沒有理由擋：種類對、不是閃光／最愛…），優先選劇情記住的那隻（benderaMon），
+# 其次等級最低的；數量要剛好（tepat）。交完（mode 'pesan'）就關掉。2026-12-07 這個畫面開著卡了 9 分鐘
+JS_SERAH = """() => { const g = globalThis.__pwGame, L = g.layarPc;
+    if (!L?.terbuka || !L.serah) return null;
+    if (L.mode === 'tunggu') return 'wait';
+    if (L.serah.lengkap || L.mode === 'pesan') { L.tutup(g); return 'tutup'; }
+    const q = L.serah.q || {}, want = q.benderaMon ? g.cerita.nilai(q.benderaMon) : null;
+    const sisa = Object.values(L.serah.sisa || {}).reduce((a, b) => a + (b > 0 ? b : 0), 0);
+    L.saring = null;
+    const cand = [];
+    (g.pc.kotak || []).forEach((b, k) => (b?.isi || []).forEach((m, s) => {
+        if (m && !L.alasanPilih(g, m, L.slotPilih({k, s}))) cand.push({k, s, lv: m.level, pri: m.pribadi === want ? 0 : 1});
+    }));
+    cand.sort((a, b) => a.pri - b.pri || a.lv - b.lv);
+    const pick = cand.slice(0, sisa);
+    if (!sisa || pick.length < sisa) { L.tutup(g); return 'kurang:' + pick.length + '/' + sisa; }
+    L.massal.clear();
+    L.jalankanSerah(g, pick.map(x => ({k: x.k, s: x.s})));
+    return 'serah:' + pick.length; }"""
+
+JS_INTERACT ="() => { const g = globalThis.__pwGame; g.interaksi(); return !!(g.dialog?.terbuka || g.tanding || g.layarAktif); }"
 
 JS_NPC_POS = """(id) => { const n = (globalThis.__pwGame.npc || []).find(x => x.idCerita === id);
     return n ? [n.x, n.y] : null; }"""
@@ -200,6 +245,15 @@ def talk_through(page, max_steps: int = 40) -> int:
     import shiny_watch as sw
     n = 0
     while n < max_steps:
+        r = page.evaluate(JS_SERAH)
+        if r:
+            if r != "wait":
+                sw.log(f"  交出寶可夢的畫面：{ {'tutup': '交完，關掉畫面'}.get(r, r) }")
+            if str(r).startswith("kurang"):
+                break
+            n += 1
+            time.sleep(1.0)
+            continue
         # 升級想學新招（已有 4 招）：交給 shiny_watch 的處理（新招比最弱的強就學，否則放棄）
         if page.evaluate("() => !!globalThis.__pwGame.lupaJurus"):
             if not page.evaluate(sw.JS_DISMISS):
@@ -393,6 +447,14 @@ def challenge_blocker(page, log) -> str:
     cands = sorted((t for t in (obj.get("pelatih") or []) if (t.get("id"), t["x"], t["y"]) not in NO_FIGHT),
                    key=lambda t: abs(t["x"] - s["x"]) + abs(t["y"] - s["y"]))
     for t in cands:
+        # 四天王／冠軍：回聯盟大廳的護士免費又不會重來，每一位都滿血再打
+        # （2026-12-06 打完蘭斯沒回復就挑戰青綠，兩隻帶傷上場，3 分鐘就輸了）
+        if str(t.get("id") or "").startswith("liga_"):
+            tim = s.get("tim") or []
+            hurt = [m for m in tim if m["hp"] < m["maks"] * LIGA_FULL]
+            if hurt:
+                log(f"  挑戰 {t['nama']} 前先回聯盟大廳補滿（{len(hurt)} 隻沒滿血）")
+                return "heal"
         plan = plan_fight(page, t["lawan"])
         if plan.get("heal"):
             log(f"  {t['nama']}（最高 Lv{t['lvMaks']}）：夠格的寶可夢血量不夠，先回寶可夢中心")
@@ -427,9 +489,10 @@ def heal_now(page, log, dismiss) -> bool:
     if not rs.travel(page, log, dismiss, "@pc"):
         log("  走不到寶可夢中心")
         return False
-    page.evaluate(rs.JS_HEAL)
+    r = page.evaluate(rs.JS_HEAL)
     time.sleep(1)
     dismiss(page)
+    log(f"  在 {rs._state(page)['peta']} 回復：{r}")
     return True
 
 
@@ -469,6 +532,16 @@ def need_training(obj: dict) -> tuple[int, str] | None:
 def go_train(page, log, set_auto, dismiss, screenshot, utama: str) -> None:
     import train_plan
     rows = train_plan.rank(page, utama)
+    if rows and not rows[0].get("sustain"):
+        # 要練的那隻沒有吸取／回復招式（使用者定的）：改由會吸取的出戰，牠在後排拿學習裝置的 50% 經驗
+        alt = train_plan.rank(page)
+        if alt and alt[0].get("sustain"):
+            holds = page.evaluate("""(n) => { const g = globalThis.__pwGame;
+                const m = g.tim.find(x => x && (x.nama === n || g.data.spesies(x.dex)?.nama === n));
+                return m ? m.pegang === 'exp_share' : null; }""", utama)
+            log(f"  {utama} 沒有吸取／回復招式，改由 {alt[0]['nama']} 出戰練等，{utama} 在後排拿學習裝置的經驗"
+                + ("" if holds else "（⚠ 牠沒有拿學習裝置，拿不到經驗）"))
+            rows = alt
     if rows:
         train_plan.go(page, log, set_auto, dismiss, screenshot, rows[0])
 
@@ -513,6 +586,14 @@ def run(page, log, set_auto, dismiss, screenshot, steps: int) -> str:
         rs.BATTLE_HOOK = None
 
 
+JS_QUEST_MON = """() => { const g = globalThis.__pwGame, p = g.pemain;
+    const n = (g.spawn?.daftar || []).find(m => m.questW2 && m.mon && m.mon.hp > 0 && !m.ditangkap && !m.milik);
+    if (!n) return null;
+    globalThis.__pwCand = [n];
+    return {idx: 0, nama: n.nama, dex: n.dex, lv: n.mon.level ?? n.level, x: n.x, y: n.y,
+            jarak: Math.abs(n.x - p.x) + Math.abs(n.y - p.y), leadLv: g.tim?.[g.aktif]?.level ?? 0}; }"""
+
+
 # 打倒過的訓練家數（存檔的 dikalahkan）：數量增加就是有進展
 JS_KALAH_N = """() => { const d = globalThis.__pwGame.dikalahkan;
     return d instanceof Set || d instanceof Map ? d.size : Array.isArray(d) ? d.length : Object.keys(d || {}).length; }"""
@@ -538,7 +619,30 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
         if not obj:
             log("劇情：目前沒有任務指示")
             return "selesai"
-        key = (obj["teks"], obj["peta"], obj["x"], obj["y"], obj["npc"])
+        # 劇情要抓的寶可夢（例：「在河道收服暴走的驚角鹿」，遊戲 cerita_r2.js 的 munculkanAmuk：野生物件帶 questW2）：
+        # 被打倒會跑掉、幾秒後在原地附近重新出現，一定要抓到。用閃光監測的捕捉流程：麻痺粉＋普通攻擊削到一半血再丟好球
+        qm = page.evaluate(JS_QUEST_MON)
+        if qm:
+            import shiny_watch as sw
+            log(f"  劇情要抓的寶可夢：{qm['nama']} Lv{qm['lv']}（距離 {qm['jarak']} 格）")
+            r = sw.handle_target(page, qm, False, kind="quest", lead_lv=qm["leadLv"], auto_after=False)
+            log(f"  捕捉結果：{r}")
+            time.sleep(2)
+            continue
+        # 支線任務「收集 0/3 銳利鳥嘴 從貓頭夜鷹身上，夜晚」：在任務地圖開 Auto 打掉落物，閃光監測會把練等地
+        # 固定在任務地圖、收集進度寫進紀錄；收集夠了任務會換成「把道具交給 NPC」，再跑一次就會去交
+        import train_plan
+        f = train_plan.farm(page)
+        if f and (obj["teks"] == f["teks"] or f["nama"] in obj["teks"]):
+            log(f"劇情：{obj['teks']}（{f['nama']} {f['ada']}/{f['jumlah']}）")
+            if f["waktuOk"]:
+                train_plan.go_farm(page, log, set_auto, dismiss, screenshot, f)
+            else:
+                log(f"  目標只在{'晚上' if f['perlu'] == 'malam' else '白天'}出現，還要約 {f['sisaMenit']} 分鐘；"
+                    "先去最佳練等地，時段到了閃光監測會自動換到任務地圖")
+                go_train(page, log, set_auto, dismiss, screenshot, obj.get("utama", ""))
+            return "farm"
+        key =(obj["teks"], obj["peta"], obj["x"], obj["y"], obj["npc"])
         tries = tries + 1 if key == last_key else 1
         last_key = key
         if tries > STEP_TRIES:
@@ -598,12 +702,34 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
                 continue
             if c == "weak":
                 return _train_weak(page, log, set_auto, dismiss, screenshot)
+            # 聯盟：四天王一人一間（balai_liga_1～4 → 冠軍室），這間打完就往下一間走
+            if isinstance(gym_peta, list) and obj["here"] in gym_peta:
+                k = gym_peta.index(obj["here"])
+                if obj.get("ligaTahap", 0) <= k:
+                    # 這一輪還沒打倒這間的成員（剛進房間 NPC 還沒出現）：下一間的門是鎖的，等一下再看
+                    log(f"  這間的成員還沒出現（聯盟進度 {obj.get('ligaTahap', 0)}），等一下")
+                    time.sleep(3)
+                    continue
+                if k + 1 < len(gym_peta):
+                    log(f"  這間沒有還沒打過的對手了，往下一間（{gym_peta[k + 1]}）")
+                    if rs.travel(page, log, dismiss, gym_peta[k + 1]):
+                        tries = 0
+                        continue
+                    log(f"  走不進下一間（{gym_peta[k + 1]}）")
+                    return "blocked"
             # 打贏館主後的劇情動畫（例：娜姿送凱西）要等畫面都關掉才會播，任務才會換：先等一下再看
             log("  道館裡沒有還沒打過的訓練家了，但任務沒有變；等劇情動畫")
             dismiss(page)
             talk_through(page)
             time.sleep(4)
             continue
+        if isinstance(gym_peta, list) and gym_peta:
+            # 聯盟任務、人在外面：任務目標是聯盟大廳的樓梯 (4,1)，走上去地圖會換成第一間，
+            # 走路函式會當成走不到（2026-12-06 因此 blocked）→ 直接把第一間當目的地
+            if rs.travel(page, log, dismiss, gym_peta[0]):
+                continue
+            log(f"  走不進聯盟第一間（{gym_peta[0]}）")
+            return "blocked"
         if isinstance(gym_peta, str) and gym_peta:
             # 道館任務、人不在道館裡：直接把道館當目的地（任務目標只是門口那一格，站上去不會自己進門）
             if rs.travel(page, log, dismiss, gym_peta):
@@ -711,7 +837,7 @@ def _go(page, sw, steps: int) -> str:
         sw.log(f"  劇情進行不下去（{r}），改去練等")
         o = page.evaluate(JS_OBJ) or {}
         go_train(page, sw.log, sw.set_auto, sw.dismiss_dialogs, sw.screenshot, o.get("utama", ""))
-    elif r != "train":
+    elif r not in ("train", "farm"):
         sw.set_auto(page, True)  # 停下來就開 Auto，監測會照常運作
     return r
 

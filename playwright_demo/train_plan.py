@@ -9,7 +9,8 @@
 
 評分（每隻出戰寶可夢 × 每張地圖，依野生出現機率加權）：
 - 傷害：用遊戲的傷害公式估算出戰寶可夢最好的攻擊招式（威力×係數×本系×命中×屬性相剋，攻擊／特攻對上野生的防禦／特防）
-- 經驗：野生的基礎經驗值 × 等級；效率＝每隻經驗值 ÷ 打倒需要的招式數
+- 經驗：野生的基礎經驗值 × 等級 × 等級差倍率（遊戲的 kaliSelisih：高 ≤5 級 ×1、≤10 ×0.75、≤20 ×0.4、>20 ×0.1）；
+  效率＝每隻經驗值 ÷ 打倒需要的招式數
 - 安全：野生寶可夢的屬性能剋出戰寶可夢、或等級比牠高，扣分；野生平均等級比出戰寶可夢高 3 級以上的地圖不選
 - 排除：豐緣地區（等級 150 以上）、狩獵地帶、沒有陸上野生寶可夢的（海峽等水上地圖）、走不到的地圖
 地圖裡的站位：到了之後走到附近野生寶可夢的中心（Auto 只打錨點附近的）。
@@ -25,8 +26,11 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import return_spot as rs
 
-JS_RANK = """([onlyLead]) => {
+JS_RANK = """async ([onlyLead]) => {
     const g = globalThis.__pwGame, P = g.dunia.peta, D = g.data;
+    // 遊戲的等級差經驗倍率（data/aturan_exp.js 的 kaliSelisih）：比野生高 ≤5 級 ×1、≤10 ×0.75、≤20 ×0.4、超過 20 ×0.1；
+    // 比野生低 5 級以上 ×1.2。學習裝置的後排隊員用牠自己的等級算
+    const X = await import('/src/data/aturan_exp.js');
     const est = (base, lv, hp) => hp ? Math.floor(2 * base * lv / 100) + lv + 10 : Math.floor(2 * base * lv / 100) + 5;
     const wild = [];
     for (const [m, v] of Object.entries(P)) {
@@ -44,8 +48,11 @@ JS_RANK = """([onlyLead]) => {
         // 有吸取（終極吸取等）或回復招式（月光等）的：Auto 打一打會自己補血，很少撤回中心。
         // 睡覺（istirahat）不算：睡著的兩回合被野生寶可夢白打，白海獅帶睡覺一樣常撤回中心
         const sustain = all.some(j => (j.efek || []).some(e => ['serap', 'pulih'].includes(e.jenis)));
+        // 後排拿學習裝置的隊員也算進去（每隻 50%，倍率用牠自己的等級）：
+        // 只看出戰那隻的話，會選「出戰的拿滿經驗、後排全部 ×0.1」的地方（2026-12-04 胡地＠雙子島，蚊香君幾乎沒經驗）
+        const share = g.tim.filter(o => o && o !== mon && o.pegang === 'exp_share');
         for (const [m, liar] of wild) {
-            let W = 0, rate = 0, lvSum = 0, threat = 0, over = 0, effSum = 0;
+            let W = 0, rate = 0, lvSum = 0, threat = 0, over = 0, effSum = 0, kaliSum = 0, timSum = 0;
             const best = {};
             for (const s of liar) {
                 const sp = D.spesies(s.dex); if (!sp) continue;
@@ -62,7 +69,10 @@ JS_RANK = """([onlyLead]) => {
                 }
                 const hp = est(sp.stat.hp, lv, true);
                 const hits = Math.max(1, Math.ceil(hp / Math.max(1, dmg)));
-                const exp = (sp.exp || 50) * lv / 7;
+                const kali = X.kaliSelisih(mon.level, lv);
+                const kaliTim = share.reduce((a, o) => a + 0.5 * X.kaliSelisih(o.level, lv), 0);
+                const exp = (sp.exp || 50) * lv / 7 * (kali + kaliTim);
+                kaliSum += p * kali; timSum += p * kaliTim;
                 // 野生寶可夢本系屬性對出戰寶可夢的相剋
                 const th = Math.max(...sp.tipe.map(t => D.efektif(t, mon.tipe)));
                 W += p; rate += p * exp / hits; lvSum += p * lv; effSum += p * eff;
@@ -76,7 +86,7 @@ JS_RANK = """([onlyLead]) => {
             // 被剋的比例超過 40% 的地方（例：雙子島的冰屬性對草系）打對折：一直被剋、跑中心，實際效率很差
             const safe = (1 - 0.6 * threat / W - 0.4 * over / W) * (threat / W > 0.4 ? 0.5 : 1);
             out.push({ti, nama: mon.nama, lv: mon.level, peta: m, judul: g.judulPeta(m), avgLv: +avgLv.toFixed(1), sustain,
-                      eff: +(effSum / W).toFixed(2), threat: Math.round(100 * threat / W),
+                      eff: +(effSum / W).toFixed(2), threat: Math.round(100 * threat / W), kaliExp: +(kaliSum / W).toFixed(2), kaliTim: +(timSum / W).toFixed(2),
                       skor: +(rate / W * Math.max(0.1, safe)).toFixed(1), jurus: Object.keys(best)});
         }
     });
@@ -118,7 +128,12 @@ def rank(page, only_lead: str | None = None) -> list:
         r["pcHop"] = h
         r["skorMentah"] = r["skor"]
         r["skor"] = round(r["skor"] * t / (t + HOP_SEC * h), 1)
-    return sorted(rows, key=lambda r: -r["skor"])
+    rows = sorted(rows, key=lambda r: -r["skor"])
+    # 沒有指定出戰寶可夢時：隊伍裡有會吸取／回復的，就只讓牠們出戰（使用者定的）。沒有回血手段的
+    # （例：蚊香君只有水槍、水炮）一直撤回中心；要練牠就放後排拿學習裝置的 50% 經驗
+    if not only_lead and any(r.get("sustain") for r in rows):
+        rows = [r for r in rows if r.get("sustain")]
+    return rows
 
 
 def switch_lead(page, log, ti: int, dismiss) -> bool:
@@ -166,6 +181,54 @@ def go(page, log, set_auto, dismiss, screenshot, plan: dict) -> bool:
     log(f"  在 {s['judul']} ({s['x']},{s['y']}) 開 Auto：{'成功' if ok else '失敗'}")
     if screenshot:
         log(f"  截圖：{screenshot(page, 'train_plan')}")
+    return ok
+
+
+# 支線任務「收集 0/3 銳利鳥嘴 從貓頭夜鷹身上，夜晚」（遊戲 data/sub_quest.js 的 jenis:"item"）：
+# 在任務地圖打倒指定的野生寶可夢，每隻 35% 掉任務道具（連續 3 次沒掉保證掉），Auto 打倒的也算
+# （battle/tarung.js 打倒野生就呼叫 alur.sq.dropLokal）；任務進行中目標的出現率 ×3。進度＝背包裡那個道具的數量。
+# 任務文字寫「夜晚」的，目標只在晚上出現（遊戲時間：晚上、白天各 60 分鐘輪流）。
+JS_FARM = """() => { const g = globalThis.__pwGame, sq = g?.alur?.sq;
+    if (!sq?.aktif || !g.waktu) return null;
+    for (const q of sq.aktif()) {
+        if (q.jenis !== 'item' || sq.siap(q) || !q.target?.peta) continue;
+        const teks = (sq.tujuanAktif?.(q)?.teks) || '';
+        const perlu = /malam|夜晚|night/i.test(teks) ? 'malam' : /siang|白天|day/i.test(teks) ? 'siang' : null;
+        const k = g.waktu.keadaan();
+        return {id: q.id, peta: q.target.peta, item: q.target.item, dex: q.target.dex || [],
+                nama: String(g.tas.info?.(q.target.item)?.nama || q.target.item),
+                judul: g.dunia?.peta?.[q.target.peta]?.prop?.judul || q.target.peta,
+                ada: g.tas.jumlah(q.target.item), jumlah: q.target.jumlah, teks, perlu,
+                fase: k.fase, sisaMenit: Math.round(k.sisa / 60000), waktuOk: !perlu || perlu === k.fase};
+    }
+    return null; }"""
+
+
+def farm(page) -> dict | None:
+    """進行中的「收集掉落物」支線任務（還沒收集夠）；沒有就 None。"""
+    try:
+        return page.evaluate(JS_FARM)
+    except Exception:  # noqa: BLE001  遊戲還沒載入完 sub_quest 之類
+        return None
+
+
+def go_farm(page, log, set_auto, dismiss, screenshot, f: dict) -> bool:
+    """去任務地圖開 Auto 打掉落物（練等地改成任務地圖）。"""
+    rows = [r for r in rank(page) if r["peta"] == f["peta"]]
+    log(f"支線任務：{f['teks']}（{f['nama']} {f['ada']}/{f['jumlah']}）→ 練等地改到任務地圖 "
+        f"{rows[0]['judul'] if rows else f['judul']}")
+    if rows:
+        return go(page, log, set_auto, dismiss, screenshot, rows[0])
+    # 排名裡沒有這張地圖（例如野生等級太高被排除）：照樣走過去，用目前的出戰寶可夢開 Auto
+    set_auto(page, False)
+    if not rs.travel(page, log, dismiss, f["peta"]):
+        log("  走不到任務地圖")
+        return False
+    s = rs._state(page)
+    rs.save_spot({**(rs.load_spot() or {}), "peta": s["peta"], "x": s["x"], "y": s["y"], "judul": s["judul"],
+                  "t": time.strftime("%Y-%m-%d %H:%M:%S")})
+    ok = set_auto(page, True)
+    log(f"  在 {s['judul']} ({s['x']},{s['y']}) 開 Auto：{'成功' if ok else '失敗'}")
     return ok
 
 

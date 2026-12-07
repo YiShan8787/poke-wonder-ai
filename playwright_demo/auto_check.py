@@ -278,6 +278,21 @@ def _queue_visible(page) -> bool:
     登入畫面也是中央白框（畫在 canvas 上），但上方有黃色「POKEMON WONDERFUL」標誌，用這點排除。"""
     if _has_visible_input(page):
         return False
+    # 遊戲裡的展示畫面（世界王結算、徽章、公告…）也是中央白框：監測抓到的遊戲物件看得出來，關掉、不算排隊。
+    # 2026-12-07 世界王結算畫面開著，被當成排隊等了 10 分鐘
+    try:
+        shown = page.evaluate("""() => { const g = globalThis.__pwGame, L = g?.layarAktif;
+            if (!L || g.dialog?.terbuka) return null;
+            const n = L.constructor?.name || '';
+            if (!/Lencana|Hasil|Kabar|Hadiah|Podium/.test(n)) return null;
+            try { L.tutup(g); } catch (e) {}
+            return n; }""")
+    except Exception:  # noqa: BLE001
+        shown = None
+    if shown:
+        print(f"[check] 關掉遊戲的展示畫面 {shown}（不是排隊）", file=sys.stderr)
+        time.sleep(1)
+        return False
     import io
     from PIL import Image
     shot = Image.open(io.BytesIO(page.screenshot())).convert("RGB")
