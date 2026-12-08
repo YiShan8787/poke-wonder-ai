@@ -709,6 +709,13 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
         # （館主要先打贏徒弟），不要再往外走
         gym_peta = (obj.get("gym") or {}).get("peta")
         in_gym = obj["here"] == gym_peta or (isinstance(gym_peta, list) and obj["here"] in gym_peta)
+        # 道館就在野外地圖上（小茜的牧場在向陽原野）：任務指向一格、沒有 NPC、那格旁邊也沒有訓練家
+        # （例：「幫大奶罐採集 5 束草」指向草叢，站上去就採到）→ 照座標走，不要當成在道館裡等劇情
+        # （2026-12-08 因此 stuck）
+        if (in_gym and obj["here"] == obj["peta"] and obj["x"] is not None and not obj["npc"]
+                and not any(abs(p["x"] - obj["x"]) + abs(p["y"] - obj["y"]) <= 1 for p in obj.get("pelatih") or [])):
+            in_gym = False
+            gym_peta = None
         if in_gym:
             c = challenge_blocker(page, log)
             if c == "fight":

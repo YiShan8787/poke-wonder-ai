@@ -7,6 +7,7 @@ playwright_demo/shiny_shots/
 playwright_demo/shiny_log.txt
 playwright_demo/wb_log.txt
 playwright_demo/train_spot.json
+playwright_demo/train_stats.json
 playwright_demo/story_block.json
 playwright_demo/catch.lock
 playwright_demo/script.lock

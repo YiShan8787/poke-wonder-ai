@@ -109,8 +109,11 @@ JS_PC_HOPS = """([from]) => { const f = """ + rs.JS_ROUTE + """; const r = f([fr
 # 撤回中心的時間成本：出戰寶可夢 HP 低於 25% 就回中心回復再走回來，這段時間沒有經驗。
 #   實測（蚊香君＠紅蓮火山口，離中心 6 張地圖）：每打約 3.5 分鐘就撤一次，來回 2.5 分鐘 → 只有 58% 的時間在練。
 #   有效率＝練的時間 ÷（練的時間＋來回時間）；沒有吸取／回復招式的撐得短，有的撐得久。
-TRAIN_SEC = {True: 1200, False: 210}  # 撤一次之前能打多久（秒）：有／沒有吸取或回復招式
-HOP_SEC = 25                          # 每換一張地圖，來回多花的秒數
+#   2026-12-07 實測（野生 Lv84～87、出戰 Lv104～108）：巨蔓藤（終極吸取）＠蔚藍海灘中位數 217 秒就撤、
+#   來回中心 256 秒（4 張地圖）；胡地（自我再生）＠寒風道路 47 秒就撤。有吸取招式也撐不了 1200 秒，基準改成 240 秒。
+#   有實測（return_spot.observed）就用實測，這裡只是還沒去過的地方的估計
+TRAIN_SEC = {True: 240, False: 210}  # 撤一次之前能打多久（秒）：有／沒有吸取或回復招式
+HOP_SEC = 60                         # 每換一張地圖，來回多花的秒數（實測 4 張地圖 230～260 秒）
 
 
 def rank(page, only_lead: str | None = None) -> list:
@@ -125,9 +128,19 @@ def rank(page, only_lead: str | None = None) -> list:
         # 野生的等級越接近、越多隻剋牠，掉血越快、撐得越短（實測那次等級差 19、沒有被剋）
         gap = max(0.3, min(2.0, (r["lv"] - r["avgLv"]) / 19))
         t = TRAIN_SEC[bool(r.get("sustain"))] * gap * (1 - 0.5 * r["threat"] / 100)
+        trip = HOP_SEC * h
+        # 有實測（撤回中心時記的，return_spot.observed）就用實測：估計常常差很多
+        t_obs, trip_obs = rs.observed(r["nama"], r["peta"])
+        if t_obs is not None:
+            t = t_obs
+        if trip_obs is not None:
+            trip = trip_obs
         r["pcHop"] = h
+        r["hidup"] = round(t)
+        r["jalan"] = round(trip)
+        r["ukur"] = t_obs is not None
         r["skorMentah"] = r["skor"]
-        r["skor"] = round(r["skor"] * t / (t + HOP_SEC * h), 1)
+        r["skor"] = round(r["skor"] * t / (t + trip), 1)
     rows = sorted(rows, key=lambda r: -r["skor"])
     # 沒有指定出戰寶可夢時：隊伍裡有會吸取／回復的，就只讓牠們出戰（使用者定的）。沒有回血手段的
     # （例：蚊香君只有水槍、水炮）一直撤回中心；要練牠就放後排拿學習裝置的 50% 經驗
@@ -178,6 +191,8 @@ def go(page, log, set_auto, dismiss, screenshot, plan: dict) -> bool:
                   "t": time.strftime("%Y-%m-%d %H:%M:%S")})
     switch_lead(page, log, plan["ti"], dismiss)
     ok = set_auto(page, True)
+    if ok:
+        rs.mark_arrived(s["peta"], plan["nama"])
     log(f"  在 {s['judul']} ({s['x']},{s['y']}) 開 Auto：{'成功' if ok else '失敗'}")
     if screenshot:
         log(f"  截圖：{screenshot(page, 'train_plan')}")

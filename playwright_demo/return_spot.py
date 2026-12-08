@@ -141,6 +141,64 @@ def save_spot(spot: dict) -> None:
         json.dump(spot, f, ensure_ascii=False)
 
 
+# ── 練等地實測：撐多久撤一次、來回中心多久 ────────────────────────────────────
+# train_plan 的估計（有吸取／回復招式撐 1200 秒）常常差很多：2026-12-07 胡地（自我再生）＠寒風道路
+# 估計撐 1000 秒、評分 969 排第 1，實際 35～100 秒就撤回中心（防禦低，被象牙豬的物理招式打），
+# 來回中心又要 3 分多鐘。所以每次撤回都記下實際撐了幾秒、來回花了幾秒，排名時有實測就用實測。
+STATS_FILE = os.path.join(HERE, "train_stats.json")
+STATS_KEEP = 6          # 每個（出戰寶可夢, 地圖）留最近幾筆
+STATS_MAX_SEC = 7200    # 超過這麼久沒撤回的不算（監測停過、跑去打世界王）
+
+
+def _load_stats() -> dict:
+    try:
+        with open(STATS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_stats(d: dict) -> None:
+    with open(STATS_FILE, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+
+
+def _push_stat(d: dict, k: str, v: float) -> None:
+    d[k] = (d.get(k) or [])[-(STATS_KEEP - 1):] + [round(v)]
+
+
+def mark_arrived(peta: str, lead: str | None) -> None:
+    """在練等地開了 Auto：記下時間，撤回中心時算撐了多久。"""
+    d = _load_stats()
+    d["_tiba"] = {"peta": peta, "lead": lead, "t": time.time()}
+    _save_stats(d)
+
+
+def record_retreat(peta: str, lead: str | None) -> None:
+    d = _load_stats()
+    a = d.pop("_tiba", None)
+    if lead and a and a.get("peta") == peta and a.get("lead") == lead and 0 < time.time() - a["t"] < STATS_MAX_SEC:
+        _push_stat(d, f"{lead}|{peta}", time.time() - a["t"])
+    _save_stats(d)
+
+
+def record_trip(peta: str, sec: float) -> None:
+    if 0 < sec < 1800:
+        d = _load_stats()
+        _push_stat(d, f"@{peta}", sec)
+        _save_stats(d)
+
+
+def observed(lead: str, peta: str) -> tuple[float | None, float | None]:
+    """（撐多久的中位數，至少 2 筆；來回中心的中位數，至少 1 筆），沒有就 None。"""
+    d = _load_stats()
+
+    def med(v, n):
+        v = sorted(v or [])
+        return v[len(v) // 2] if len(v) >= n else None
+    return med(d.get(f"{lead}|{peta}"), 2), med(d.get(f"@{peta}"), 1)
+
+
 class Watcher:
     """shiny_watch 每輪呼叫 observe()：記住練功地點，判斷要不要動作。
     回傳 'back'（被送回中心，要走回練功地）、'heal'（隊伍有寶可夢倒下，要去中心回復再回來）或 None。"""
@@ -411,6 +469,8 @@ def _back_to_spot(page, log, set_auto, dismiss, screenshot, spot) -> bool:
     s = _state(page)
     restore_lead(page, log, dismiss)
     ok = set_auto(page, True)
+    if ok:
+        mark_arrived(spot["peta"], (spot.get("lead") or {}).get("nama"))
     log(f"  回到 {s['judul']} ({s['x']},{s['y']})；Auto {'已開回' if ok else '開不起來'}")
     if screenshot:
         log(f"  截圖：{screenshot(page, 'back_to_spot')}")
@@ -432,6 +492,10 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
     why = f"{s['pingsan']} 隻寶可夢倒下" if s["pingsan"] else \
         f"出戰寶可夢 HP 剩 {lead_m['hp']}/{lead_m['maks']}" if lead_m else "需要回復"
     log(f"去中心回復：{why}，目前在 {s['judul']} ({s['x']},{s['y']})")
+    t_heal = time.time()
+    from_spot = bool(spot) and s["peta"] == spot.get("peta")
+    if from_spot:
+        record_retreat(spot["peta"], (spot.get("lead") or {}).get("nama"))
     set_auto(page, False)
     # 叫回場上的寶可夢（練等用的倒下後 Auto 換上的弱隊友），不再戰鬥
     page.evaluate("() => { const t = globalThis.__pwGame.tarung; try { if (t?.aktif) t.panggil(); } catch (e) {} }")
@@ -465,7 +529,10 @@ def go_heal(page, log, set_auto, dismiss, screenshot=None) -> bool:
     if not spot:
         log("  沒有記住的練功地點，停在中心")
         return False
-    return _back_to_spot(page, log, set_auto, dismiss, screenshot, spot)
+    ok = _back_to_spot(page, log, set_auto, dismiss, screenshot, spot)
+    if ok and from_spot:
+        record_trip(spot["peta"], time.time() - t_heal)
+    return ok
 
 
 # ── 買精靈球 ──────────────────────────────────────────────────────────────────
