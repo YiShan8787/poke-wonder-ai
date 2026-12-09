@@ -49,7 +49,7 @@ JS_PLACE = """() => {
     return {peta: g.peta.nama, ruang: nurse ? 'pokecenter' : g.peta.prop?.ruang || null, x: p.x, y: p.y,
             auto: !!g.auto?.aktif, titik: g.auto?.aktif ? g.auto.titik || null : null,
             liar: (g.peta.pokemonLiar || []).length, judul: g.judulPeta?.(g.peta.nama) || g.peta.nama,
-            gerak: !!p.bergerak, sibuk: !!g.sibuk || !!g.dialog?.terbuka || !!g.jeda,  // 對話框開著角色不能動
+            gerak: !!p.bergerak, selancar: !!p.selancar, sibuk: !!g.sibuk || !!g.dialog?.terbuka || !!g.jeda,  // 對話框開著角色不能動
             tarung: !!g.tarung?.aktif, tanding: !!g.tanding,
             pingsan: (g.tim || []).filter(m => m && m.hp <= 0).length,
             lead: (m => m && {pribadi: m.pribadi, nama: m.nama, dex: m.dex})(g.tim?.[g.aktif]),
@@ -111,6 +111,42 @@ JS_ROUTE = """([from, to, banned]) => {
 # 遊戲的尋路 jalurKe 預設最多搜尋 900 格；大片空地的地圖（狩獵地帶 48×40）走到遠處會超過上限被判定「沒路」，所以放大到 5000
 JS_NEXT = """([tx, ty]) => { const g = globalThis.__pwGame;
     try { return g.jalurKe(g.pemain, tx, ty, 5000) || null; } catch (e) { return null; } }"""
+
+# 衝浪尋路：遊戲的 jalurKe 只走陸地。目標在水的另一邊（沙洲、洞窟湖對岸、島上的洞口）時，
+# 把水面也當成能走的格子做 BFS，回傳下一格；第一次下水前由 _walk_map 呼叫遊戲的 mulaiSelancar（等同面向水按衝浪）。
+# 要有衝浪的坐騎（peluit.izin() 是 ok／darurat）。野生寶可夢會站在水上擋路（liarDi），每一步都重算。
+# 2026-12-09 珊瑚洞窟一帶被留在沙洲、湖對岸好幾次，之前都要另外跑衝浪腳本帶出來
+# door=True（要走進出口／門）：目標格本身走不上去也可以當終點（踏上去就換地圖）
+JS_SURF = """([targets, door]) => { const g = globalThis.__pwGame, P = g.peta, me = g.pemain;
+    const izin = g.peluit?.izin?.();
+    if (!me.selancar && izin !== 'ok' && izin !== 'darurat') return null;
+    const W = P.lebar, H = P.tinggi, key = (x, y) => y * W + x;
+    const gk = new Set(targets.map(([x, y]) => key(x, y)));
+    const occ = (x, y) => (g.npc || []).some(n => n.x === x && n.y === y)
+        || (g.pokemonNpc || []).some(n => n.x === x && n.y === y) || !!g.liarDi?.(x, y, me);
+    const pass = (x, y) => x >= 0 && y >= 0 && x < W && y < H && !occ(x, y)
+        && (P.air(x, y) || g.bisaDilewati(x, y, null));
+    const k0 = key(me.x, me.y), prev = new Map([[k0, null]]), q = [k0];
+    while (q.length) {
+        const k = q.shift(), x = k % W, y = Math.floor(k / W);
+        if (gk.has(k) && k !== k0) {
+            let n = k, langkah = 1;
+            while (prev.get(n) !== k0) { n = prev.get(n); langkah++; }
+            const nx = n % W, ny = Math.floor(n / W);
+            return {x: nx, y: ny, air: !!P.air(nx, ny), langkah};
+        }
+        for (const [dx, dy] of [[0, 1], [1, 0], [0, -1], [-1, 0]]) {
+            const nx = x + dx, ny = y + dy, n = key(nx, ny);
+            if (nx < 0 || ny < 0 || nx >= W || ny >= H || prev.has(n)) continue;
+            if (!pass(nx, ny) && !(door && gk.has(n) && !occ(nx, ny))) continue;
+            prev.set(n, k); q.push(n);
+        }
+    }
+    return null; }"""
+
+JS_SURF_START = """(arah) => { const g = globalThis.__pwGame; g.pemain.arah = arah;
+    try { return !!g.mulaiSelancar(); } catch (e) { return false; } }"""
+ARAH = {(1, 0): "kanan", (-1, 0): "kiri", (0, 1): "bawah", (0, -1): "atas"}
 
 JS_HEAL = """() => {
     const g = globalThis.__pwGame;
@@ -320,6 +356,7 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
     m0 = start["peta"]
     stuck, last = 0, None
     no_path = None
+    surfed = False
     _sw.wait_catch_lock()  # 監測正在抓寶可夢（可能是閃光）時不要移動：一移動丟球就中斷
     t0 = time.time()
     while time.time() - t0 < MAP_TIMEOUT:
@@ -369,10 +406,24 @@ def _walk_map(page, targets: list, push: str | None, dismiss) -> str:
                 return "blocked"
             continue
         nxt = None
-        for t in targets:
-            nxt = page.evaluate(JS_NEXT, list(t))
-            if isinstance(nxt, list):
-                break
+        if not s.get("selancar"):  # 衝浪中遊戲的 jalurKe 不會走水面，直接用衝浪尋路
+            for t in targets:
+                nxt = page.evaluate(JS_NEXT, list(t))
+                if isinstance(nxt, list):
+                    break
+        if not isinstance(nxt, list):
+            sf = page.evaluate(JS_SURF, [[list(t) for t in targets], bool(push)])
+            if sf:
+                d = (sf["x"] - s["x"], sf["y"] - s["y"])
+                if sf["air"] and not s.get("selancar") and d in ARAH:
+                    ok = page.evaluate(JS_SURF_START, ARAH[d])
+                    if not surfed:
+                        _sw.log(f"  陸路走不到，改用衝浪（{sf['langkah']} 步）：{'開始衝浪' if ok else '衝浪失敗'}")
+                    surfed = True
+                    time.sleep(1.5)
+                    if ok:
+                        continue
+                nxt = [sf["x"], sf["y"]]
         if not isinstance(nxt, list):
             # 找不到路可能只是暫時被擋（野生寶可夢、別的玩家站在窄路上）：持續 NO_PATH_WAIT 秒才算走不到
             no_path = no_path or time.time()
@@ -544,12 +595,16 @@ MONEY_KEEP = 10000       # 買完至少留這麼多錢
 # 超級球／高級球是抓閃光用的（BALL_ORDER 先丟高級球、再丟超級球）：
 #   超級球每家友好商店都有賣，少於 3 顆就專程去買
 #   高級球只有部分商店賣（交叉市、玉虹市、聯盟大廳…），門檻 0 = 不專程跑，去商店時那家有賣就順便補
+#   厲害傷藥：劇情對訓練家／道館每場最多用 5 瓶（story_step 的 BATTLE_POTIONS），少於 5 瓶就去買
+#   （2026-12-09 燈塔連打火箭隊時用完）；Auto 不准用（POT_ALLOWED 沒有）。需要徽章，大部分友好商店都有
+#   全滿藥：門檻 0，去商店時順便補
 SHOP_LIST = [("poke_ball", 6, BALL_TARGET), ("paralyze_heal", 3, 10), ("antidote", 3, 10),
-             ("great_ball", 3, 20), ("ultra_ball", 0, 0)]
+             ("great_ball", 3, 20), ("ultra_ball", 0, 0), ("hyper_potion", 5, 10), ("max_potion", 0, 0)]
 # 依現有金錢決定要買到幾個（錢多就多買，少跑幾趟）：(預算佔目前金錢的比例, 最多買到幾個)
 # 解毒藥：中毒在走路時也會扣血，沒藥解的話常常還沒走到寶可夢中心就倒下
 SHOP_BUDGET = {"poke_ball": (0.10, 200), "paralyze_heal": (0.03, 50), "antidote": (0.02, 50),
-               "great_ball": (0.04, 30), "ultra_ball": (0.10, 50)}
+               "great_ball": (0.04, 30), "ultra_ball": (0.10, 50), "hyper_potion": (0.05, 30),
+               "max_potion": (0.04, 10)}
 
 
 def shop_target(item: str, min_target: int, uang: int, harga: int) -> int:

@@ -73,8 +73,11 @@ JS_OBJ = """async () => {
         // 阿筆道館 Lv104+，腳本因此先去練等）
         const defNpc = tj.npc ? (g.cerita?.npc || []).find(x => x.id === tj.npc) : diTitik;
         const sqNpc = /^sq_/.test(tj.npc || '') || (!!defNpc && defNpc.peran !== 'pelatih');
-        let a = sqNpc ? null : T.gymTujuan(tj, g.cerita?.keadaanLencana);
-        if (!a && !sqNpc && Number.isInteger(tj.x)) {
+        // 任務 NPC 是一般訓練家（不是館主）：看他自己的隊伍，不套道館等級（2026-12-09「去燈塔查看奇怪的人」
+        // 被歸在阿蜜道館 Lv120+，燈塔的火箭隊才 Lv110～118，腳本因此先去練等）
+        const lawanNpc = !!defNpc && defNpc.peran === 'pelatih' && !defNpc.gym;
+        let a = (sqNpc || lawanNpc) ? null : T.gymTujuan(tj, g.cerita?.keadaanLencana);
+        if (!a && !sqNpc && !lawanNpc && Number.isInteger(tj.x)) {
             // 任務文字已經翻成中文，gymTujuan 的對照表對不上：改看任務目標那一格的門通到哪張地圖（gym_xxx）
             const G = await import('/src/data/gym.js'), P = g.dunia?.peta?.[tj.peta || g.peta.nama];
             const prop = (o, k) => (o.properties || []).find(q => q.name === k)?.value;
@@ -102,6 +105,26 @@ JS_OBJ = """async () => {
     } catch (e) {}
     let titik = null;
     try { titik = T.titikTujuan(g); } catch (e) {}
+    // 任務座標就在出口旁邊（例：「穿過西邊的缺口前往峽谷道路」指向遠古遺跡 (1,31) 的落石擋路物，
+    // 出口在 (0,30)～(0,33)）：要的是穿過出口，走到那一格本身可能走不到
+    let keluarDekat = null;
+    try {
+        if (Number.isInteger(tj.x)) {
+            const P = g.dunia?.peta?.[tj.peta || g.peta.nama];
+            const prop = (o, k) => (o.properties || []).find(q => q.name === k)?.value;
+            // 劇情鎖住的門（門前有 penghalang 指向這扇門，例：珊瑚洞窟 B1F「進入底下的基地」指向 (30,25)，
+            // 基地樓梯在 (30,27)、柵欄在 (30,26)，打完潛水員的支線才打開）：任務座標在門前 2 格內也算
+            const gembok = new Set((P?.objek || []).filter(o => o.type === 'penghalang' && prop(o, 'pintu')).map(o => prop(o, 'pintu')));
+            const k = (P?.objek || []).find(o => {
+                const pintu = o.type === 'pintu' && gembok.has(prop(o, 'label'));
+                if ((o.type !== 'keluar' && !pintu) || !prop(o, 'ke_map')) return false;
+                const x0 = Math.floor(o.x / 16), y0 = Math.floor(o.y / 16);
+                const x1 = x0 + Math.max(1, Math.round((o.width || 16) / 16)) - 1, y1 = y0 + Math.max(1, Math.round((o.height || 16) / 16)) - 1;
+                return Math.max(x0 - tj.x, 0, tj.x - x1) + Math.max(y0 - tj.y, 0, tj.y - y1) <= (pintu ? 2 : 1);
+            });
+            keluarDekat = k ? prop(k, 'ke_map') : null;
+        }
+    } catch (e) {}
     const npcId = tj.npc || diTitik?.id || null;
     const n = npcId ? (g.npc || []).find(x => x.idCerita === npcId) : null;
     const lvTim = t => Math.max(0, ...(t || []).map(m => m.level || (Array.isArray(m) ? m[1] : 0) || 0));
@@ -127,7 +150,7 @@ JS_OBJ = """async () => {
             npcAda: n ? {nama: n.nama, x: n.x, y: n.y, petarung: !!n.petarung, lvMaks: lvTim(n.tim),
                          kalah: kalah(n), lawan: (n.tim || []).map(m => ({dex: m.dex, lv: m.level}))} : null,
             ligaTahap: +((/^liga_\\d+:(\\d+)/.exec(g.cerita?.nilai?.('liga.putaran') || '') || [])[1] || 0),
-            gym, titik, here: g.peta.nama, judul: g.judulPeta?.(tj.peta || g.peta.nama),
+            gym, titik, keluarDekat, here: g.peta.nama, judul: g.judulPeta?.(tj.peta || g.peta.nama),
             pelatih, lvUtama: Math.max(0, ...g.tim.map(m => m.level)),
             utama: (g.tim.reduce((a, m) => (!a || m.level > a.level ? m : a), null) || {}).nama};
 }"""
@@ -169,6 +192,14 @@ JS_SERAH = """() => { const g = globalThis.__pwGame, L = g.layarPc;
     return 'serah:' + pick.length; }"""
 
 JS_INTERACT ="() => { const g = globalThis.__pwGame; g.interaksi(); return !!(g.dialog?.terbuka || g.tanding || g.layarAktif); }"
+
+# 目前地圖上頭上有「!」（支線任務可以接）的 NPC，最近的先
+JS_NPC_SERU = """() => { const g = globalThis.__pwGame, me = g.pemain;
+    const def = (n) => (g.cerita?.npc || []).find(d => d.id === n.idCerita);   // 「!」記號在劇情登記的 NPC 上（tanda）
+    const l = (g.npc || []).filter(n => { try { return (n.tanda || def(n)?.tanda)?.() === '!'; } catch (e) { return false; } })
+        .map(n => ({id: n.idCerita || null, nama: n.nama, x: n.x, y: n.y, d: Math.abs(n.x - me.x) + Math.abs(n.y - me.y)}))
+        .sort((a, b) => a.d - b.d);
+    return l[0] || null; }"""
 
 JS_NPC_POS = """(id) => { const n = (globalThis.__pwGame.npc || []).find(x => x.idCerita === id);
     return n ? [n.x, n.y] : null; }"""
@@ -220,6 +251,181 @@ JS_MATCH = """(foes) => {
         return {i, nama: m.nama, lv: m.level, hp: m.hp, maks: m.stat?.hp || 1, skor: Math.round(ft.length ? s / ft.length : 0), gap: m.level - maxLv};
     }).sort((a, b) => b.skor - a.skor);
 }"""
+
+# 訓練家對戰中玩家也能用藥（遊戲 konfig ATURAN_BATTLE：只限傷藥／好傷藥／厲害傷藥／全滿藥，每場最多 5 次）。
+# 道館館主自己有 5 瓶厲害傷藥／全滿藥、HP 30% 以下就用（aturan_battle 的 jatahPotionNpc，tingkat「kuat」），
+# 我們不用藥的話一隻一隻被耗掉（2026-12-09 巨蔓藤 Lv126 對小茜 Lv105～108 連輸 3 次）
+BATTLE_POTIONS = ["hyper_potion", "max_potion", "super_potion", "potion"]
+JS_POTION = """async (urut) => {
+    const g = globalThis.__pwGame, m = g.tim[g.aktif];
+    if (!m || m.hp <= 0) return null;
+    const P = globalThis.__pwPakai || (globalThis.__pwPakai = await import('/src/data/pakai_item.js'));
+    const id = urut.find(k => g.tas.jumlah(k) > 0);
+    if (!id) return {ok: false, pesan: 'tidak ada'};
+    const r = P.pakaiItem(g, id, g.aktif);
+    return {ok: !!r?.ok, id, pesan: r?.pesan || null, hp: m.hp, maks: m.stat?.hp};
+}"""
+POTION_MAX = 5
+
+# 支線任務「趕走躁動的寶可夢」（遊戲 sub_quest.js 的 jenis:"kalahkan"、target.rocket 帶 liar:true）：
+# 目標是任務地圖上指定座標的野生寶可夢（spawn 物件帶 sqLiar，不會消失），打倒才算（sub_quest_alur 的 kalahLiar）。
+# 任務只給座標、沒有 NPC，以前會被當成「沒有訓練家」等劇情動畫 → stuck（2026-12-09 遠古遺跡的夢妖、黑暗鴉）
+JS_SQ_LIAR = """(xy) => {
+    const g = globalThis.__pwGame, pm = g.pemain;
+    const c = (g.spawn?.daftar || []).filter(n => n.sqLiar && n.mon && n.mon.hp > 0);
+    if (!c.length) return null;
+    const d = n => xy ? Math.abs(n.x - xy[0]) + Math.abs(n.y - xy[1]) : Math.abs(n.x - pm.x) + Math.abs(n.y - pm.y);
+    const n = c.sort((a, b) => d(a) - d(b))[0];
+    globalThis.__pwTarget = n;
+    return {x: Math.round(n.x), y: Math.round(n.y), nama: n.mon.nama, dex: n.mon.dex, lv: n.mon.level, hp: n.mon.hp,
+            maks: n.mon.stat?.hp || 1, n: c.length};
+}"""
+JS_SQ_STATE = """() => {
+    const g = globalThis.__pwGame, n = globalThis.__pwTarget, m = g.tim[g.aktif];
+    return {gone: !n || !(g.spawn.daftar || []).includes(n) || !(n.mon?.hp > 0), hp: n?.mon?.hp ?? 0,
+            maks: n?.mon?.stat?.hp || 1, me: m?.hp ?? 0, meMaks: m?.stat?.hp || 1, nama: m?.nama};
+}"""
+
+# 支線任務「調查／檢查 N 個地點」（遊戲 sub_quest.js 的 jenis:"periksa"、target.titik）：任務座標指向下一個還沒查的點
+# （石碑等擺設，常常是牆），要走到旁邊面向它按調查鍵（game.js 互動 → alur.sq.periksaDi(x, y)）。
+# 只走過去不會算（2026-12-09 遠古遺跡「0/3 已調查石碑」走到旁邊等劇情 → stuck）
+JS_SQ_PERIKSA = """([x, y]) => {
+    const g = globalThis.__pwGame, sq = g.alur?.sq, peta = g.peta?.nama;
+    if (!sq?.aktif) return false;
+    return sq.aktif().some(q => q.jenis === 'periksa' && q.target?.peta === peta
+        && (q.target.titik || []).some(([a, b]) => a === x && b === y));
+}"""
+JS_PERIKSA_DO = """([x, y]) => !!globalThis.__pwGame.alur?.sq?.periksaDi(x, y)"""
+
+
+def inspect_quest_point(page, log, dismiss, x: int, y: int) -> bool:
+    log(f"  任務要調查 ({x},{y})，走過去調查")
+    r = rs._walk_map(page, [p for p in rs._near(x, y, 1) if abs(p[0] - x) + abs(p[1] - y) == 1], None, dismiss)
+    if r != "arrived":
+        r = rs._walk_map(page, rs._near(x, y, 1), None, dismiss)
+    if r != "arrived":
+        log(f"  走不到調查地點 ({x},{y})：{r}")
+        return False
+    ok = page.evaluate(JS_PERIKSA_DO, [x, y])
+    time.sleep(0.5)
+    talk_through(page)
+    log(f"  調查 ({x},{y})：{'ok' if ok else '沒有反應'}")
+    return ok
+
+
+def defeat_quest_wild(page, log, dismiss) -> str | None:
+    """打倒任務指定的野生寶可夢。回傳 'menang'／'heal'（出戰的血不夠或倒下）／None（地圖上沒有）。"""
+    import shiny_watch as sw
+    obj_xy = page.evaluate("() => { const t = globalThis.__pwGame.cerita?.tujuan; return t && t.x != null ? [t.x, t.y] : null; }")
+    # 被打倒或離開地圖後，遊戲 3 秒後才重新放出來，戰鬥中（路上被野生寶可夢纏住）不放 → 最多等 20 秒
+    w = None
+    t_w = time.time()
+    while time.time() - t_w < 20:
+        w = page.evaluate(JS_SQ_LIAR, obj_xy)
+        if w:
+            break
+        time.sleep(1.5)
+    if not w:
+        return None
+    # 依目標的屬性挑出戰（夢妖是幽靈、黑暗鴉是惡／飛行），不是用任務所屬道館（松葉）的隊伍來挑
+    plan = plan_fight(page, [{"dex": w["dex"], "lv": w["lv"]}])
+    if plan.get("pick"):
+        switch_active(page, plan["pick"]["i"])
+    m = page.evaluate(JS_SQ_STATE)
+    if m["me"] < m["meMaks"] * HP_MIN_FIGHT:
+        return "heal"
+    log(f"  任務要打倒的野生寶可夢：{w['nama']} Lv{w['lv']} 在 ({w['x']},{w['y']})（還有 {w['n']} 隻）")
+    return _fight_wild(page, log, dismiss, w)
+
+
+def _fight_wild(page, log, dismiss, w: dict) -> str:
+    """走到 globalThis.__pwTarget（w 是它的資訊）旁邊、鎖定開打，打到牠消失。回傳 'menang'／'heal'。"""
+    import shiny_watch as sw
+    r = rs._walk_map(page, rs._near(w["x"], w["y"], 2), None, dismiss)
+    if r != "arrived":
+        log(f"  走不到牠旁邊：{r}，在原地打")
+    sw.release_companion(page)
+    page.evaluate(sw.JS_ENGAGE)
+    t0, last = time.time(), 0.0
+    while time.time() - t0 < 180:
+        st = page.evaluate(JS_SQ_STATE)
+        if st["gone"]:
+            log(f"  打倒了 {w['nama']}")
+            return "menang"
+        if st["me"] <= 0 or st["me"] < st["meMaks"] * HEAL_AT:
+            sl = page.evaluate(JS_SLOTS) or {}
+            if st["me"] > 0 and sl.get("heal"):
+                page.keyboard.press(f"Digit{sl['heal']}")
+                time.sleep(1.2)
+                continue
+            log(f"  {st['nama']} HP {st['me']}/{st['meMaks']}，先回寶可夢中心")
+            sw.recall_companion(page)
+            return "heal"
+        if time.time() - last >= SKILL_INTERVAL:
+            page.evaluate(sw.JS_ENGAGE)
+            sl = page.evaluate(JS_SLOTS) or {}
+            if (sl.get("best") or {}).get("slot"):
+                page.keyboard.press(f"Digit{sl['best']['slot']}")
+            last = time.time()
+        time.sleep(0.3)
+    log(f"  3 分鐘還沒打倒 {w['nama']}（HP {st['hp']}/{st['maks']}）")
+    sw.recall_companion(page)
+    return "heal"
+
+
+# 收集掉落物的支線任務（jenis:"item"，例：「從赫拉克羅斯和阿利多斯身上收集 3 個元氣根」）：Auto 練等規定出戰的要會
+# 吸取／回復，但那隻可能被任務目標剋（胡地 vs 蟲系），2026-12-09 瀑布山谷 100 分鐘回中心 15 趟才 2/3。
+# 改成腳本只找目標種類打，依目標屬性派出戰的（噴火龍：火剋蟲、蟲打牠 ×0.25）
+JS_WILD_DEX = """(dex) => {
+    const g = globalThis.__pwGame, pm = g.pemain;
+    const c = (g.spawn?.daftar || []).filter(n => n.mon && n.mon.hp > 0 && dex.includes(n.mon.dex) && !n.mon.shiny);
+    if (!c.length) return null;
+    const d = n => Math.abs(n.x - pm.x) + Math.abs(n.y - pm.y);
+    const n = c.sort((a, b) => d(a) - d(b))[0];
+    globalThis.__pwTarget = n;
+    return {x: Math.round(n.x), y: Math.round(n.y), nama: n.mon.nama, dex: n.mon.dex, lv: n.mon.level, n: c.length};
+}"""
+HUNT_SEC = 20 * 60
+HUNT_WAIT = 60
+
+
+def hunt_item(page, log, set_auto, dismiss, f: dict) -> bool:
+    """在任務地圖只打任務目標種類，收集到 f['jumlah'] 個就回傳 True；時間到、找不到目標回傳 False。"""
+    item = f["item"]
+    t0, t_seen = time.time(), time.time()
+    log(f"  只找 {f['nama']} 的目標種類打（{f['ada']}/{f['jumlah']}），依目標屬性派出戰的")
+    set_auto(page, False)
+    while time.time() - t0 < HUNT_SEC:
+        ada = page.evaluate("(k) => globalThis.__pwGame.tas.jumlah(k)", item)
+        if ada >= f["jumlah"]:
+            log(f"  {f['nama']} 收集好了（{ada}/{f['jumlah']}）")
+            return True
+        if page.evaluate("() => globalThis.__pwGame.peta.nama") != f["peta"]:
+            if not rs.travel(page, log, dismiss, f["peta"]):
+                return False
+        w = page.evaluate(JS_WILD_DEX, f["dex"])
+        if not w:
+            if time.time() - t_seen > HUNT_WAIT:
+                log(f"  {HUNT_WAIT} 秒沒看到目標種類")
+                return False
+            time.sleep(2)
+            continue
+        t_seen = time.time()
+        plan = plan_fight(page, [{"dex": w["dex"], "lv": w["lv"]}])
+        if plan.get("pick"):
+            switch_active(page, plan["pick"]["i"])
+        m = page.evaluate(JS_SQ_STATE)
+        if m["me"] < m["meMaks"] * HP_MIN_FIGHT:
+            if not heal_now(page, log, dismiss):
+                return False
+            continue
+        log(f"  打 {w['nama']} Lv{w['lv']}（{ada}/{f['jumlah']}），派 {m['nama']}")
+        if _fight_wild(page, log, dismiss, w) == "heal" and not heal_now(page, log, dismiss):
+            return False
+        time.sleep(1.5)
+    log(f"  {HUNT_SEC // 60} 分鐘還沒收集好")
+    return False
+
 
 KEY_TO = {(1, 0): "ArrowRight", (-1, 0): "ArrowLeft", (0, 1): "ArrowDown", (0, -1): "ArrowUp"}
 
@@ -288,6 +494,7 @@ def fight(page, log) -> str:
     t0 = time.time()
     last = 0.0
     warned = False
+    potions, potion_t = 0, 0.0
     # 時間到但對戰還在進行就繼續打（畫面被降速時一場會打很久；以前時間到就當成輸了、丟下對戰不管），最多 3 倍時間
     while time.time() - t0 < BATTLE_TIMEOUT * 3:
         st = page.evaluate(JS_BATTLE)
@@ -316,7 +523,21 @@ def fight(page, log) -> str:
             continue
         if time.time() - last >= SKILL_INTERVAL:
             sl = page.evaluate(JS_SLOTS) or {}
-            key = sl.get("heal") if sl.get("heal") and st["hp"] < st["maks"] * HEAL_AT else (sl.get("best") or {}).get("slot")
+            low = st["hp"] < st["maks"] * HEAL_AT
+            if low and not sl.get("heal") and potions < POTION_MAX and time.time() - potion_t >= 3:
+                # 沒有回復招式：用藥（遊戲限制每場 5 次）
+                potion_t = time.time()
+                try:
+                    r = page.evaluate(JS_POTION, BATTLE_POTIONS)
+                except Exception as e:  # noqa: BLE001
+                    r = {"ok": False, "pesan": str(e)[:80]}
+                if r and r.get("ok"):
+                    potions += 1
+                    log(f"  用 {r['id']}（HP {st['hp']}/{st['maks']}，這場第 {potions} 次）")
+                else:
+                    log(f"  用藥失敗：{(r or {}).get('pesan')}")
+                    potions = POTION_MAX  # 藥用完或不准用：這場不再試
+            key = sl.get("heal") if sl.get("heal") and low else (sl.get("best") or {}).get("slot")
             if key:
                 page.keyboard.press(f"Digit{key}")
             last = time.time()
@@ -409,6 +630,18 @@ def approach_npc(page, log, npc_id: str | None, dismiss, pos0: tuple | None = No
     if arah in VEC:
         front = (nx + VEC[arah][0], ny + VEC[arah][1])
         sides = [front] + [t for t in sides if t != front]
+
+    # NPC 帶著的寶可夢（g.pokemonNpc）站的格子走不上去，尋路卻當成空地：2026-12-09 阿四前面那格站著六尾，
+    # 一直往那格走、3 分鐘逾時。站得上去的格子排前面
+    def free_first(sd):
+        ok = page.evaluate("""(s) => { const g = globalThis.__pwGame;
+            return s.map(([x, y]) => { try { return !!g.bisaDilewati(x, y, null); } catch (e) { return true; } }); }""", sd)
+        # 尋路會挑最近的一格，被占住的格子留在清單裡還是會被選到 → 有空的就只給空的
+        return [t for t, o in zip(sd, ok) if o] or sd
+    if arah in VEC and not page.evaluate("([x, y]) => { try { return !!globalThis.__pwGame.bisaDilewati(x, y, null); } "
+                                         "catch (e) { return true; } }", list(sides[0])):
+        arah = None  # 正面那格被占住：不要先硬走那一格
+    sides = sides[:1] + free_first(sides[1:]) if arah in VEC else free_first(sides)
     r = "blocked"
     for _ in range(3):  # NPC 會走動：走到緊鄰的格子，到了再確認還在旁邊
         # 先試正面那一格（走得到就站那裡），不行再讓尋路選最近的一格
@@ -422,7 +655,7 @@ def approach_npc(page, log, npc_id: str | None, dismiss, pos0: tuple | None = No
         if abs(cur[0] - s["x"]) + abs(cur[1] - s["y"]) == 1:
             break
         nx, ny = cur
-        sides = [(nx, ny + 1), (nx - 1, ny), (nx + 1, ny), (nx, ny - 1)]
+        sides = free_first([(nx, ny + 1), (nx - 1, ny), (nx + 1, ny), (nx, ny - 1)])
         r = "moved"
     if r != "arrived":
         # 櫃台後面的 NPC：隔著櫃台（下面兩格）也能說話
@@ -655,7 +888,13 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
         if f and (obj["teks"] == f["teks"] or f["nama"] in obj["teks"]
                   or (f.get("jenis") == "cerita" and obj["peta"] == f["peta"])):
             log(f"劇情：{obj['teks']}（{f['nama']} {f['ada']}/{f['jumlah']}）")
+            if f["waktuOk"] and f.get("jenis") == "item" and f.get("dex") \
+                    and hunt_item(page, log, set_auto, dismiss, f):
+                tries = 0
+                time.sleep(2)
+                continue
             if f["waktuOk"]:
+                # 找不到目標、時間到：照舊在任務地圖開 Auto，監測會固定練等地
                 train_plan.go_farm(page, log, set_auto, dismiss, screenshot, f)
             else:
                 log(f"  目標只在{'晚上' if f['perlu'] == 'malam' else '白天'}出現，還要約 {f['sisaMenit']} 分鐘；"
@@ -711,11 +950,35 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
         in_gym = obj["here"] == gym_peta or (isinstance(gym_peta, list) and obj["here"] in gym_peta)
         # 道館就在野外地圖上（小茜的牧場在向陽原野）：任務指向一格、沒有 NPC、那格旁邊也沒有訓練家
         # （例：「幫大奶罐採集 5 束草」指向草叢，站上去就採到）→ 照座標走，不要當成在道館裡等劇情
-        # （2026-12-08 因此 stuck）
+        # （2026-12-08 因此 stuck）。館主站在目標格附近（「在南邊的場地挑戰松葉」指向館主前面 2 格、
+        # 玩家要站的位置，2026-12-09 被當成採集類任務，走過去就 stuck）時照樣當成道館，去挑戰館主
+        def _near_obj(p, r):
+            return abs(p["x"] - obj["x"]) + abs(p["y"] - obj["y"]) <= r
         if (in_gym and obj["here"] == obj["peta"] and obj["x"] is not None and not obj["npc"]
-                and not any(abs(p["x"] - obj["x"]) + abs(p["y"] - obj["y"]) <= 1 for p in obj.get("pelatih") or [])):
+                and not any(_near_obj(p, 1) or (str(p.get("id") or "").startswith("gym_") and _near_obj(p, 3))
+                            for p in obj.get("pelatih") or [])):
             in_gym = False
             gym_peta = None
+        # 支線任務要調查的地點（石碑等）：走到旁邊按調查
+        if (obj["here"] == obj["peta"] and obj["x"] is not None and not obj["npc"]
+                and page.evaluate(JS_SQ_PERIKSA, [obj["x"], obj["y"]])):
+            if inspect_quest_point(page, log, dismiss, obj["x"], obj["y"]):
+                tries = 0
+                time.sleep(1)
+                continue
+            return "blocked"
+        # 任務要打倒的野生寶可夢（「趕走躁動的寶可夢」）：在任務地圖上就去打
+        if obj["here"] == obj["peta"] and obj["x"] is not None and not obj["npc"] and not obj.get("keluarDekat"):
+            r = defeat_quest_wild(page, log, dismiss)
+            if r == "menang":
+                tries = 0
+                time.sleep(2)
+                continue
+            if r == "heal":
+                if heal_now(page, log, dismiss):
+                    tries = max(0, tries - 1)
+                    continue
+                return "stuck"
         if in_gym:
             c = challenge_blocker(page, log)
             if c == "fight":
@@ -761,6 +1024,15 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
             # 道館任務、人不在道館裡：直接把道館當目的地（任務目標只是門口那一格，站上去不會自己進門）
             if rs.travel(page, log, dismiss, gym_peta):
                 continue
+        if obj.get("keluarDekat") and obj["here"] == obj["keluarDekat"]:
+            # 已經穿過任務座標旁的門，任務箭頭卻沒換（珊瑚洞窟 B1F「進入底下的基地」：進了基地，任務還指著門口；
+            # 下一個支線的 NPC 頭上有「!」站在基地裡）→ 找這張地圖上頭上有「!」的 NPC 說話接任務
+            q = page.evaluate(JS_NPC_SERU)
+            if q:
+                log(f"  穿過門了但任務沒換：找頭上有「!」的 {q['nama']} ({q['x']},{q['y']}) 說話")
+                if approach_npc(page, log, q.get("id"), dismiss, (q["x"], q["y"])):
+                    time.sleep(2)
+                    continue
         if obj["here"] != obj["peta"]:
             if not rs.travel(page, log, dismiss, obj["peta"]):
                 # 路上可能站著擋路的訓練家（關卡守衛：要主動跟他說話才會開打，他站的格子擋住出口）
@@ -777,6 +1049,12 @@ def _run(page, log, set_auto, dismiss, screenshot, steps, flag, on_battle) -> st
             continue
         if obj["npc"]:
             if not approach_npc(page, log, obj["npc"], dismiss):
+                return "blocked"
+        elif obj["x"] is not None and obj.get("keluarDekat"):
+            # 任務座標在出口旁邊（「穿過西邊的缺口前往峽谷道路」）：直接走出去，到了任務就會換
+            log(f"  任務地點在往 {obj['keluarDekat']} 的出口旁邊，穿過去")
+            if not rs.travel(page, log, dismiss, obj["keluarDekat"]):
+                log(f"  走不過往 {obj['keluarDekat']} 的出口")
                 return "blocked"
         elif obj["x"] is not None and (obj.get("titik") or {}).get("keluar") and (obj.get("titik") or {}).get("ke"):
             # 任務地點是一扇門（例：「到紅蓮火山調查夏伯」指向紅蓮道館的門）：走上去就會換地圖，
