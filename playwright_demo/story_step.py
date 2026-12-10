@@ -96,6 +96,13 @@ JS_OBJ = """async () => {
             }
             if (a && G.sudahMenang?.(g.cerita?.keadaanLencana, a.id)) a = null;
         }
+        if (!a && !sqNpc && !lawanNpc) {
+            // 人在四天王的房間裡：任務只剩文字（cerita_b24 的 masukPeta 進房間後 aturTujuan({teks})，沒有地圖、座標），
+            // gymTujuan 對不上 → 看目前房間屬於哪個聯盟。2026-12-10 城都聯盟打倒梨花後沒往下一間走，stuck
+            const G = await import('/src/data/gym.js'), semua = Array.isArray(G.GYM) ? G.GYM : Object.values(G.GYM || {});
+            a = semua.find(x => (x?.anggota || []).some(m => m.peta === g.peta.nama)) || null;
+            if (a && G.sudahMenang?.(g.cerita?.keadaanLencana, a.id)) a = null;
+        }
         if (a) {
             const tims = a.anggota ? a.anggota.flatMap(m => m.tim || []) : (a.tim || []);
             gym = {id: a.id, nama: a.nama, ace: a.ace, lvMaks: Math.max(0, ...tims.map(x => x[1] || 0)),
@@ -115,8 +122,13 @@ JS_OBJ = """async () => {
             // 劇情鎖住的門（門前有 penghalang 指向這扇門，例：珊瑚洞窟 B1F「進入底下的基地」指向 (30,25)，
             // 基地樓梯在 (30,27)、柵欄在 (30,26)，打完潛水員的支線才打開）：任務座標在門前 2 格內也算
             const gembok = new Set((P?.objek || []).filter(o => o.type === 'penghalang' && prop(o, 'pintu')).map(o => prop(o, 'pintu')));
+            // 任務座標就是門前要站的那一格（門的 arah 從那一格走進去）：要的是進門。
+            // 2026-12-10「進入聯盟之路盡頭的寶可夢聯盟」指向 (20,11)，聯盟的門在 (20,10)、arah=atas；
+            // 遊戲（cerita_b24 的 masukPeta）要進了聯盟大廳任務才會換，站在門前會一直 stuck
+            const VEC = {atas: [0, -1], bawah: [0, 1], kiri: [-1, 0], kanan: [1, 0]};
+            const depan = o => { const v = VEC[prop(o, 'arah')]; return !!v && Math.floor(o.x / 16) === tj.x + v[0] && Math.floor(o.y / 16) === tj.y + v[1]; };
             const k = (P?.objek || []).find(o => {
-                const pintu = o.type === 'pintu' && gembok.has(prop(o, 'label'));
+                const pintu = o.type === 'pintu' && (gembok.has(prop(o, 'label')) || depan(o));
                 if ((o.type !== 'keluar' && !pintu) || !prop(o, 'ke_map')) return false;
                 const x0 = Math.floor(o.x / 16), y0 = Math.floor(o.y / 16);
                 const x1 = x0 + Math.max(1, Math.round((o.width || 16) / 16)) - 1, y1 = y0 + Math.max(1, Math.round((o.height || 16) / 16)) - 1;
@@ -1186,7 +1198,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="照遊戲任務指示推進劇情")
     ap.add_argument("--go", action="store_true", help="推進劇情")
     ap.add_argument("--steps", type=int, default=15)
+    # 使用者同意這一次不照等級差規則時才用（例：2026-12-10 城都冠軍阿渡 Lv145，主力 Lv150 但屬性合適的白海獅只有 Lv146）
+    ap.add_argument("--gap", type=int, default=None, help=f"這次的等級差門檻（預設 {LV_GAP}，使用者定的規則）")
     args = ap.parse_args()
+    if args.gap is not None:
+        globals()["LV_GAP"] = args.gap
     from playwright.sync_api import sync_playwright
     import shiny_watch as sw
     p = sync_playwright().start()
