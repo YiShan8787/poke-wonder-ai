@@ -212,26 +212,53 @@ JS_BATTLE = """() => {
             lvUtama: Math.max(0, ...g.tim.map(x => x.level)),
             hp: m?.hp ?? 0, maks: m?.stat?.hp || 1,
             tim: g.tim.map((x, i) => ({i, nama: x.nama, lv: x.level, hp: x.hp})),
-            lawan: T.mon ? {nama: T.mon.nama, dex: T.mon.dex, lv: T.mon.level, hp: T.mon.hp, tipe: T.mon.tipe} : null,
+            // T.mon 是場上的物件，HP 在 T.mon.mon（寶可夢資料）裡
+            lawan: T.mon ? {nama: T.mon.nama, dex: T.mon.dex, lv: T.mon.level, hp: T.mon.mon?.hp ?? T.mon.hp,
+                            maks: T.mon.mon?.stat?.hp || T.mon.stat?.hp || 1, sp: Math.round(T.mon.nilaiSp ?? 0),
+                            tipe: T.mon.tipe} : null,
+            potionNpc: T.potionNpc || 0, jatahPotion: T.jatahPotion || 0,
             npcTim: (T.npc?.tim || []).map(x => ({dex: x.dex, lv: x.level})),
             npcId: T.npc?.idCerita || T.npc?.id || T.npc?.nama, peta: g.peta?.nama,
             sisa: (T.sisa || []).filter(Boolean).length, dialog: !!g.dialog?.terbuka};
 }"""
 
 # 出戰寶可夢評分最高的攻擊招式、回復招式在第幾格（和 wb_watch 一樣的評分）
-JS_SLOTS = """() => {
-    const g = globalThis.__pwGame, m = g.tim[g.aktif];
+# 招式要 SP、用完有冷卻（遊戲 battle/cooldown.js 的 statusJurus：alasan 'sp'／'cooldown'／'larangan'…），
+# 按了沒準備好的招式什麼都不會發生。以前只按「威力最高」的那招、不看對手屬性：2026-12-10 對柳伯（冰系）
+# 蚊香泳士一直按水炮（水打冰／水 ×0.5、SP 要很多），一隻都沒打倒就用完 5 瓶藥輸了。
+# 現在只挑準備好的招式，乘上對目前對手的屬性相剋（訓練家戰看 tanding.mon，野生看出戰寶可夢鎖定的目標）
+JS_SLOTS = """async (foeTipe) => {
+    const g = globalThis.__pwGame, m = g.tim[g.aktif], p = g.pendamping, D = g.data;
     if (!m) return null;
-    let best = null, heal = null;
+    let st = [];
+    try {
+        const C = globalThis.__pwCd || (globalThis.__pwCd = await import('/src/battle/cooldown.js'));
+        if (p?.mon === m) st = C.statusJurus(g, p) || [];
+    } catch (e) {}
+    const ft = foeTipe || g.tanding?.mon?.tipe || p?.target?.mon?.tipe || null;
+    // SP 是瓶頸：2026-12-10 蚊香泳士一直按 SP 10 的水槍（對白海獅 ×0.5），SP 永遠存不到吸取拳的 35，
+    // 60 秒只出了 3 次吸取拳。所以用「每點 SP 的傷害」挑：最划算的那招 SP 不夠就等，
+    // 只有其他準備好的招式每點 SP 傷害有它的 8 成以上才先按
+    const rows = [];
+    let heal = null, healSiap = false;
     m.jurus.forEach((id, i) => {
-        const j = g.data.dataJurus(id);
+        const j = D.dataJurus(id);
         if (!j) return;
-        if ((j.efek || []).some(e => e.jenis === 'pulih')) { heal = i + 1; return; }
+        const s = st.find(x => x.slot === i), siap = !s || s.siap;
+        if ((j.efek || []).some(e => e.jenis === 'pulih')) { heal = i + 1; healSiap = siap; return; }
         if (!j.power || j.kat === 'status') return;
-        const v = j.power * (j.pengali ?? 1) * (m.tipe.includes(j.tipe) ? 1.5 : 1) * Math.min(1, (j.akurasi || 100) / 100);
-        if (!best || v > best.v) best = {slot: i + 1, v, nama: j.nama};
+        const ef = ft && ft.length ? D.efektif(j.tipe, ft) : 1;
+        const v = j.power * (j.pengali ?? 1) * (m.tipe.includes(j.tipe) ? 1.5 : 1) * Math.min(1, (j.akurasi || 100) / 100) * ef;
+        rows.push({slot: i + 1, v: Math.round(v), per: v / Math.max(1, s?.sp ?? j.sp ?? 1), nama: j.nama, ef, siap,
+                   alasan: s?.alasan || null});
     });
-    return {best, heal};
+    const kena = rows.filter(r => r.v > 0);
+    const bestAll = kena.sort((a, b) => b.per - a.per || b.v - a.v)[0] || null;
+    let best = null;
+    if (bestAll?.siap) best = bestAll;
+    else if (bestAll) best = kena.filter(r => r.siap && r.per >= bestAll.per * 0.8).sort((a, b) => b.v - a.v)[0] || null;
+    if (!kena.length) best = rows.find(r => r.siap) || null;   // 全都打不到（免疫）就隨便按一招
+    return {best, heal, healSiap, bestAll, sp: p?.mon === m ? Math.round(p.nilaiSp ?? 0) : null};
 }"""
 
 # 隊伍每一隻對上對手隊伍的屬性評分：(最好的攻擊招式 威力×係數×本系×相剋) ÷ (對手屬性打牠的最大倍率)，對每隻對手平均。
@@ -495,11 +522,42 @@ def fight(page, log) -> str:
     last = 0.0
     warned = False
     potions, potion_t = 0, 0.0
+    # 對戰紀錄：對手換人／倒下、每 20 秒雙方 HP 與 SP、按了哪些招式（2026-12-10 輸給柳伯時只知道用了藥，看不出為什麼打不倒）
+    foe_key, foe_hp0, npc_pot = None, 0, 0
+    presses: dict[str, int] = {}
+    last_log = time.time()
+
+    def mmss() -> str:
+        s = int(time.time() - t0)
+        return f"{s // 60}:{s % 60:02d}"
     # 時間到但對戰還在進行就繼續打（畫面被降速時一場會打很久；以前時間到就當成輸了、丟下對戰不管），最多 3 倍時間
     while time.time() - t0 < BATTLE_TIMEOUT * 3:
         st = page.evaluate(JS_BATTLE)
         if not st:
             break
+        lw = st.get("lawan")
+        if lw and lw.get("hp") is not None:   # 剛丟出來（球還在飛）時 hp 還沒設定
+            k = (lw["nama"], lw["lv"])
+            if k != foe_key:
+                if foe_key:
+                    log(f"  [{mmss()}] 對手換下 {foe_key[0]}")
+                foe_key, foe_hp0 = k, lw["hp"]
+                log(f"  [{mmss()}] 對手派出 {lw['nama']} Lv{lw['lv']}（{'/'.join(lw.get('tipe') or [])}，HP {lw['hp']}/{lw['maks']}）")
+            elif lw["hp"] <= 0 and foe_hp0 > 0:
+                log(f"  [{mmss()}] 打倒 {lw['nama']}（剩 {st['sisa']} 隻）")
+                foe_hp0 = 0
+        if st.get("potionNpc", 0) > npc_pot:
+            npc_pot = st["potionNpc"]
+            log(f"  [{mmss()}] 對手用藥（第 {npc_pot}/{st.get('jatahPotion')} 次）")
+        if time.time() - last_log >= 20:
+            last_log = time.time()
+            sl = page.evaluate(JS_SLOTS, (lw or {}).get("tipe")) or {}
+            me = next((m for m in st["tim"] if m["i"] == st["aktif"]), {})
+            b, ba = sl.get("best") or {}, sl.get("bestAll") or {}
+            note = f"，最好的 {ba.get('nama')} 沒準備好（{ba.get('alasan')}）" if ba and ba.get("nama") != b.get("nama") else ""
+            log(f"  [{mmss()}] 我方 {me.get('nama')} HP {st['hp']}/{st['maks']} SP {sl.get('sp')}｜"
+                f"對手 {(lw or {}).get('nama')} HP {(lw or {}).get('hp')}/{(lw or {}).get('maks')}｜"
+                f"出招 {b.get('nama')}（×{b.get('ef')}）{note}｜按過 {presses}")
         if not warned and time.time() - t0 >= BATTLE_TIMEOUT:
             warned = True
             log(f"  對戰超過 {BATTLE_TIMEOUT // 60} 分鐘還沒結束（畫面可能被降速），繼續打")
@@ -522,7 +580,7 @@ def fight(page, log) -> str:
             time.sleep(0.5)
             continue
         if time.time() - last >= SKILL_INTERVAL:
-            sl = page.evaluate(JS_SLOTS) or {}
+            sl = page.evaluate(JS_SLOTS, (st.get("lawan") or {}).get("tipe")) or {}
             low = st["hp"] < st["maks"] * HEAL_AT
             if low and not sl.get("heal") and potions < POTION_MAX and time.time() - potion_t >= 3:
                 # 沒有回復招式：用藥（遊戲限制每場 5 次）
@@ -537,11 +595,15 @@ def fight(page, log) -> str:
                 else:
                     log(f"  用藥失敗：{(r or {}).get('pesan')}")
                     potions = POTION_MAX  # 藥用完或不准用：這場不再試
-            key = sl.get("heal") if sl.get("heal") and low else (sl.get("best") or {}).get("slot")
+            use_heal = bool(sl.get("heal") and sl.get("healSiap") and low)
+            key = sl.get("heal") if use_heal else (sl.get("best") or {}).get("slot")
             if key:
                 page.keyboard.press(f"Digit{key}")
+                nm = "回復" if use_heal else (sl.get("best") or {}).get("nama")
+                presses[nm] = presses.get(nm, 0) + 1
             last = time.time()
         time.sleep(0.3)
+    log(f"  對戰結束（{mmss()}），按過的招式：{presses}，我方用藥 {potions} 次、對手用藥 {npc_pot} 次")
     talk_through(page)
     # 輸了會被送回寶可夢中心、隊伍回滿，所以不能看 HP；看這個訓練家有沒有被打敗
     won = page.evaluate("() => { const g = globalThis.__pwGame, n = globalThis.__pwFoe; return !!(n && g.sudahKalah?.(n)); }")
