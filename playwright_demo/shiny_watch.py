@@ -100,7 +100,9 @@ def _preload(page) -> None:
     """尋路要用的遊戲模組先載入到頁面全域（return_spot.JS_ROUTE 是同步函式，不能 import）。"""
     try:
         page.evaluate("""async () => { if (!globalThis.__pwGerbang)
-            globalThis.__pwGerbang = await import('/src/data/gerbang.js'); }""")
+            globalThis.__pwGerbang = await import('/src/data/gerbang.js');
+            // 渡輪（關都雙子島海峽 ↔ 城都瑠璃市碼頭）：尋路把它當成一條路
+            if (!globalThis.__pwKapal) globalThis.__pwKapal = await import('/src/data/kapal.js'); }""")
     except Exception:  # noqa: BLE001  載入失敗就照舊尋路（不排除關卡）
         pass
 

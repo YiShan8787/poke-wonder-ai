@@ -77,6 +77,12 @@ JS_ROUTE = """([from, to, banned]) => {
         catch (e) { return false; } };
     const exits = m => (P[m]?.objek || []).filter(o => (o.type === 'pintu' || o.type === 'keluar') && P[prop(o, 'ke_map')]
         && !tutupO(m, o));
+    // 渡輪（遊戲 data/kapal.js）：關都雙子島海峽 ↔ 城都瑠璃市碼頭，跟船長說話付 ¥5,000（2 小時內來回免費）。
+    // 2026-12-10 打世界王全倒被送回關都玉虹市的中心，沒有這條路就回不了城都（劇情、練等地都判定走不到）
+    const K = globalThis.__pwKapal;
+    const feri = m => { try { const d = K?.DERMAGA?.[m];
+            if (!d || d.r3 || !P[d.ke] || !K.boleh(g) || (m === K.ASAL && !K.kapalBersandar(g))) return null;
+            return d.ke; } catch (e) { return null; } };
     // to = '@pc'：最近的寶可夢中心（或有護士的地圖，例：聯盟大廳）；'@mart'：最近的友好商店
     const nurse = m => (P[m]?.objek || []).some(o => o.type === 'npc' && prop(o, 'layanan') === 'rawat');
     const goal = m => to === '@pc' ? (P[m]?.prop?.ruang === 'pokecenter' || nurse(m))
@@ -91,6 +97,8 @@ JS_ROUTE = """([from, to, banned]) => {
             if (prev.has(n) || bad.has(m + '>' + n)) continue;
             prev.set(n, m); q.push(n);
         }
+        const f = feri(m);
+        if (f && !prev.has(f) && !bad.has(m + '>' + f)) { prev.set(f, m); q.push(f); }
     }
     if (!end) return null;
     const maps = [];
@@ -104,7 +112,7 @@ JS_ROUTE = """([from, to, banned]) => {
             for (let dx = 0; dx < Math.max(1, Math.round(o.width / 16)); dx++)
                 for (let dy = 0; dy < Math.max(1, Math.round(o.height / 16)); dy++) tiles.push([x0 + dx, y0 + dy]);
         }
-        return {peta: m, ke: n, tiles, arah};
+        return {peta: m, ke: n, tiles, arah, feri: !tiles.length && feri(m) === n};
     });
 }"""
 
@@ -807,6 +815,51 @@ def evolve_pending(page, log, dismiss) -> list:
     return done
 
 
+JS_KAPTEN = """() => { const g = globalThis.__pwGame, K = globalThis.__pwKapal;
+    const n = (g.npc || []).find(n => n.idCerita === 'kapten_kapal');
+    if (n) return [n.x, n.y];
+    const r = K?.letakDermaga?.(g.dunia, g.peta.nama);
+    return r ? r.kapten.slice(0, 2) : null; }"""
+
+# 等同跟船長說話選「是」：遊戲 data/kapal.js 的 berangkatFeri（存檔 → 伺服器扣船票或用還有效的票 → 開船）
+JS_FERI = """async () => { const g = globalThis.__pwGame, K = globalThis.__pwKapal, m = g.peta.nama;
+    const d = K?.DERMAGA?.[m];
+    if (!d) return 'no-dock';
+    if (g.bayarKapal) return 'busy';
+    const tarif = K.tarifFeri(g, m);
+    if (!tarif) return K.berlayar(g, d.ke) ? 'ok' : 'fail';
+    g.bayarKapal = true;
+    try { return (await K.berangkatFeri(g, d, 'Kapten Kapal', tarif)) ? 'ok' : 'fail'; }
+    finally { g.bayarKapal = null; } }"""
+
+
+def _take_ferry(page, log, dismiss, hop) -> bool:
+    """走到船長旁邊搭渡輪。到了對岸回傳 True。"""
+    kap = page.evaluate(JS_KAPTEN)
+    if not kap:
+        log(f"  {hop['peta']} 找不到渡輪船長")
+        return False
+    kx, ky = kap
+    r = _walk_map(page, [(kx, ky + 1), (kx - 1, ky), (kx + 1, ky), (kx, ky - 1)], None, dismiss)
+    if r != "arrived":
+        log(f"  走不到渡輪船長旁邊 ({kx},{ky})（{r}）")
+        return False
+    money0 = page.evaluate("() => globalThis.__pwGame.uang")
+    res = page.evaluate(JS_FERI)
+    t0 = time.time()
+    while time.time() - t0 < 20:
+        s = _state(page)
+        if s and s["peta"] != hop["peta"]:
+            paid = money0 - page.evaluate("() => globalThis.__pwGame.uang")
+            log(f"  搭渡輪：{hop['peta']} → {s['peta']}（船票 ¥{paid:,}）")
+            time.sleep(2)
+            return True
+        time.sleep(0.5)
+    dismiss(page)
+    log(f"  搭渡輪失敗（{res}）")
+    return False
+
+
 def travel(page, log, dismiss, peta: str, x: int | None = None, y: int | None = None) -> bool:
     """跨地圖走到 peta 的 (x, y)（走不到那一格就停在附近；x 為 None 時進到地圖就好）。
     peta = '@pc' 表示最近的寶可夢中心。到了目標地圖回傳 True。"""
@@ -844,6 +897,11 @@ def travel(page, log, dismiss, peta: str, x: int | None = None, y: int | None = 
             log(f"  找不到從 {s['peta']} 到 {peta} 的路")
             return False
         hop = route[0]
+        if hop.get("feri"):
+            if _take_ferry(page, log, dismiss, hop):
+                continue
+            banned.append(f"{hop['peta']}>{hop['ke']}")
+            continue
         r = _walk_map(page, [tuple(t) for t in hop["tiles"]], PUSH.get(hop["arah"] or "", None), dismiss)
         if r == "changed":
             log(f"  {hop['peta']} → {_state(page)['peta']}")
